@@ -10,7 +10,7 @@ provider's own CLI, and otherwise stays asleep.
 |---|---|---|---|---|
 | Claude (Pro/Max) | `claude` | OAuth usage endpoint (the data behind `/usage`) | `claude -p`, no tools, MCP or session persistence | `haiku` |
 | OpenCode Go | `opencode-go` | Go usage endpoint, read-only Console token | `opencode run` in an archived throwaway session, deleted afterwards | `opencode-go/deepseek-v4.1-flash` |
-| Codex (ChatGPT plan) | `codex` | ChatGPT usage endpoint (the data behind `/status`) | `codex exec --ephemeral`, read-only sandbox, low reasoning | `gpt-6-luna` |
+| Codex (ChatGPT plan) | `codex` | ChatGPT usage endpoint (the data behind `/status`) | `codex exec --ephemeral`, read-only sandbox, low reasoning | `luna` (alias) |
 
 A typical idle account costs three requests per window: a usage check at the
 boundary, the ping, and a confirmation.
@@ -57,6 +57,13 @@ usage endpoint. `aisk login` prompts for it (hidden input), or takes
 
 Options: `--model` overrides the ping model, `--cli` the CLI binary,
 `--config-dir` adopts a non-default CLI directory.
+
+Model aliases keep the cheapest model current without config changes. Claude
+Code resolves `haiku` itself. Codex has no aliases, so aisk resolves a bare
+family name (`luna`, `sol`, ...) on every ping to the newest listed,
+non-retiring `gpt-<version>-<family>` in the account's `codex debug models`
+catalog; `aisk doctor` shows the result (`luna -> gpt-6-luna`). A full model
+name is used as given.
 
 ## Running
 

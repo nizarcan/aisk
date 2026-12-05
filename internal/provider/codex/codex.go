@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,9 +39,11 @@ type adapter struct{}
 
 func init() { provider.Register(adapter{}) }
 
-func (adapter) ID() string           { return "codex" }
-func (adapter) DisplayName() string  { return "Codex" }
-func (adapter) DefaultModel() string { return "gpt-6-luna" }
+func (adapter) ID() string          { return "codex" }
+func (adapter) DisplayName() string { return "Codex" }
+
+// DefaultModel is a family alias, resolved per ping (see resolveModel).
+func (adapter) DefaultModel() string { return "luna" }
 func (adapter) AdoptHint() string    { return "~/.codex (the Codex CLI's default login)" }
 
 func (adapter) Params() window.Params {
@@ -209,6 +213,86 @@ func (adapter) Probe(ctx context.Context, a *account.Account) (*window.Usage, er
 	return u, nil
 }
 
+// familyRE matches a bare model family such as "luna" or "sol".
+var familyRE = regexp.MustCompile(`^[a-z]+$`)
+
+type catalog struct {
+	Models []struct {
+		Slug       string          `json:"slug"`
+		Visibility string          `json:"visibility"`
+		Upgrade    json.RawMessage `json:"upgrade"`
+	} `json:"models"`
+}
+
+// version parses the dotted version of "gpt-<version>-<family>".
+func version(slug, family string) ([]int, bool) {
+	v, ok := strings.CutPrefix(slug, "gpt-")
+	if !ok {
+		return nil, false
+	}
+	v, ok = strings.CutSuffix(v, "-"+family)
+	if !ok || v == "" {
+		return nil, false
+	}
+	var out []int
+	for _, part := range strings.Split(v, ".") {
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, false
+		}
+		out = append(out, n)
+	}
+	return out, true
+}
+
+func newer(a, b []int) bool {
+	for i := 0; i < len(a) || i < len(b); i++ {
+		var x, y int
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if x != y {
+			return x > y
+		}
+	}
+	return false
+}
+
+// resolveModel turns a family alias ("luna") into the newest listed,
+// non-retiring "gpt-<version>-<family>" in the account's Codex model
+// catalog, the way Claude Code resolves "haiku". Full model names pass
+// through unchanged. Codex itself rejects bare family names.
+func resolveModel(ctx context.Context, a *account.Account, cli, model string) (string, error) {
+	if !familyRE.MatchString(model) {
+		return model, nil
+	}
+	res, err := provider.Run(ctx, 30*time.Second, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "debug", "models")
+	if err != nil {
+		return "", fmt.Errorf("resolve model %q: %w", model, err)
+	}
+	var cat catalog
+	if err := json.Unmarshal([]byte(res.Stdout), &cat); err != nil || res.ExitCode != 0 {
+		return "", fmt.Errorf("resolve model %q: cannot read `codex debug models` (exit %d)", model, res.ExitCode)
+	}
+	best, bestVersion := "", []int(nil)
+	for _, m := range cat.Models {
+		retiring := len(m.Upgrade) > 0 && string(m.Upgrade) != "null"
+		if m.Visibility == "hide" || retiring {
+			continue
+		}
+		if v, ok := version(m.Slug, model); ok && (best == "" || newer(v, bestVersion)) {
+			best, bestVersion = m.Slug, v
+		}
+	}
+	if best == "" {
+		return "", fmt.Errorf("no listed Codex model in the %q family", model)
+	}
+	return best, nil
+}
+
 type event struct {
 	Type    string `json:"type"`
 	Message string `json:"message"`
@@ -229,6 +313,10 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 	if err := os.MkdirAll(a.WorkDir(), 0o700); err != nil {
 		return nil, err
 	}
+	model, err := resolveModel(ctx, a, cli, provider.Model(p, a))
+	if err != nil {
+		return nil, err
+	}
 	start := time.Now()
 	res, err := provider.Run(ctx, pingTimeout, a.WorkDir(), provider.Env(cli, envFor(a)...), cli,
 		"exec",
@@ -237,7 +325,7 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 		"--ignore-user-config",
 		"--ignore-rules",
 		"--sandbox", "read-only",
-		"--model", provider.Model(p, a),
+		"--model", model,
 		"-c", "model_reasoning_effort=low",
 		"--json",
 		prompt,
@@ -279,7 +367,7 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 		}
 		return nil, fmt.Errorf("codex exited %d: %s", res.ExitCode, provider.Tail(detail, 300))
 	}
-	return &provider.PingResult{Reply: provider.Tail(strings.TrimSpace(reply), 200), Duration: time.Since(start)}, nil
+	return &provider.PingResult{Reply: provider.Tail(strings.TrimSpace(reply), 200), Model: model, Duration: time.Since(start)}, nil
 }
 
 func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.LoginOptions) error {
@@ -317,6 +405,16 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 			detail += " " + provider.Clean(res.Stdout)
 		}
 		checks = append(checks, provider.Check{Name: "cli", OK: ok, Detail: detail})
+		alias := provider.Model(p, a)
+		if model, merr := resolveModel(ctx, a, cli, alias); merr != nil {
+			checks = append(checks, provider.Check{Name: "model", Detail: merr.Error()})
+		} else {
+			d := model
+			if model != alias {
+				d = fmt.Sprintf("%s -> %s", alias, model)
+			}
+			checks = append(checks, provider.Check{Name: "model", OK: true, Detail: d})
+		}
 	}
 	l, err := readLogin(a)
 	if err != nil {

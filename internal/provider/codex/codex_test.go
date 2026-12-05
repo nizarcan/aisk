@@ -93,6 +93,7 @@ func TestPing(t *testing.T) {
 	log := filepath.Join(dir, "args")
 	bin := filepath.Join(dir, "codex")
 	script := `#!/bin/sh
+if [ "$1" = debug ]; then cat ` + catalogFile(t) + `; exit 0; fi
 echo "$CODEX_HOME $*" > ` + log + `
 echo '{"type":"thread.started","thread_id":"t"}'
 echo '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"hi"}}'
@@ -118,11 +119,54 @@ func TestPingFailure(t *testing.T) {
 	a := newAccount(t, time.Now().Add(time.Hour))
 	bin := filepath.Join(t.TempDir(), "codex")
 	os.WriteFile(bin, []byte(`#!/bin/sh
+if [ "$1" = debug ]; then cat `+catalogFile(t)+`; exit 0; fi
 echo '{"type":"turn.failed","error":{"message":"usage limit reached"}}'
 exit 1
 `), 0o755)
 	a.CLI = bin
 	if _, err := (adapter{}).Ping(context.Background(), a); err == nil || !strings.Contains(err.Error(), "usage limit reached") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+const sampleCatalog = `{"models":[
+{"slug":"gpt-6.2-sol","visibility":"list","upgrade":null},
+{"slug":"gpt-6-luna","visibility":"list","upgrade":null},
+{"slug":"gpt-5.6-luna","visibility":"list","upgrade":null},
+{"slug":"gpt-6.10-luna","visibility":"hide","upgrade":null},
+{"slug":"gpt-6.5-luna","visibility":"list","upgrade":{"model":"gpt-6-luna"}},
+{"slug":"gpt-6-luna-mini","visibility":"list","upgrade":null}]}`
+
+func catalogFile(t *testing.T) string {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "catalog.json")
+	os.WriteFile(f, []byte(sampleCatalog), 0o644)
+	return f
+}
+
+func TestResolveModel(t *testing.T) {
+	a := newAccount(t, time.Now().Add(time.Hour))
+	cli := filepath.Join(t.TempDir(), "codex")
+	os.WriteFile(cli, []byte("#!/bin/sh\ncat "+catalogFile(t)+"\n"), 0o755)
+	cases := map[string]string{
+		"luna":          "gpt-6-luna", // newest listed, non-retiring; hidden 6.10 and retiring 6.5 skipped
+		"sol":           "gpt-6.2-sol",
+		"gpt-5.6-luna":  "gpt-5.6-luna", // full names pass through
+		"gpt-6.1-terra": "gpt-6.1-terra",
+	}
+	for in, want := range cases {
+		got, err := resolveModel(context.Background(), a, cli, in)
+		if err != nil || got != want {
+			t.Errorf("%s: got %q, %v; want %q", in, got, err, want)
+		}
+	}
+	if _, err := resolveModel(context.Background(), a, cli, "astra"); err == nil {
+		t.Error("astra: expected an error for an unknown family")
+	}
+}
+
+func TestNewer(t *testing.T) {
+	if !newer([]int{6, 1}, []int{6}) || newer([]int{5, 6}, []int{6}) || !newer([]int{6, 10}, []int{6, 2}) {
+		t.Fatal("version ordering wrong")
 	}
 }

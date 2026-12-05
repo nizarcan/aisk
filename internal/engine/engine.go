@@ -298,6 +298,9 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 	st.PingOK, st.PingDetail, st.PingCostUSD = true, res.Reply, res.CostUSD
 	st.LastPingOK, st.PingFailures = pingAt, 0
 	attrs := []any{"reply", res.Reply, "took", res.Duration.Round(time.Millisecond).String()}
+	if res.Model != "" && res.Model != provider.Model(p, a) {
+		attrs = append(attrs, "resolved_model", res.Model)
+	}
 	if res.CostUSD != nil {
 		attrs = append(attrs, "cost_usd", *res.CostUSD)
 	}

@@ -31,7 +31,9 @@ var (
 
 // PingResult is the outcome of one successful ping.
 type PingResult struct {
-	Reply    string
+	Reply string
+	// Model is the model actually used, when the provider resolved an alias.
+	Model    string
 	CostUSD  *float64
 	Duration time.Duration
 }
