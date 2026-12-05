@@ -237,3 +237,50 @@ func TestPaused(t *testing.T) {
 		t.Fatalf("probes=%d reason=%s d=%s", f.probes, st.Reason, d)
 	}
 }
+
+func TestWindowShowsUpLateAfterPing(t *testing.T) {
+	e, a, clock := setup(t)
+	e.opts.PostPingDelay = time.Millisecond
+	f := &fake{t: t, clock: clock, anchors: true}
+	visibleAfter := 0
+	f.probeFn = func() (*window.Usage, error) {
+		if f.pings > 0 {
+			visibleAfter++
+		}
+		if f.pings == 0 || visibleAfter < 3 {
+			return &window.Usage{Session: window.Window{}}, nil
+		}
+		return &window.Usage{Session: window.Window{ResetsAt: f.resets, HasUsed: true}}, nil
+	}
+	_, st := step(t, e, a, f, clock)
+	if f.pings != 1 || st.Pending == nil || st.Pending.ResetsAt.IsZero() {
+		t.Fatalf("re-probing should find the late window: pings=%d pending=%+v", f.pings, st.Pending)
+	}
+}
+
+func TestLateWindowIsNotPingedAgain(t *testing.T) {
+	e, a, clock := setup(t)
+	e.opts.PostPingDelay = time.Millisecond
+	f := &fake{t: t, clock: clock, anchors: true}
+	f.probeFn = func() (*window.Usage, error) {
+		// The endpoint shows nothing until five minutes after the ping.
+		if f.pings == 0 || clock.Sub(f.resets.Add(-5*time.Hour)) < 5*time.Minute {
+			return &window.Usage{Session: window.Window{}}, nil
+		}
+		return &window.Usage{Session: window.Window{ResetsAt: f.resets, HasUsed: true}}, nil
+	}
+	d, st := step(t, e, a, f, clock)
+	if f.pings != 1 || st.Reason != "no window after ping" || st.Pending == nil {
+		t.Fatalf("first: pings=%d reason=%s pending=%v", f.pings, st.Reason, st.Pending)
+	}
+	*clock = clock.Add(d)
+	_, st = step(t, e, a, f, clock)
+	if f.pings != 1 || st.Reason != "confirming" {
+		t.Fatalf("late window was pinged again: pings=%d reason=%s", f.pings, st.Reason)
+	}
+	*clock = clock.Add(15 * time.Minute)
+	_, st = step(t, e, a, f, clock)
+	if f.pings != 1 || !st.WindowConfirmed {
+		t.Fatalf("late window not confirmed: pings=%d confirmed=%v", f.pings, st.WindowConfirmed)
+	}
+}

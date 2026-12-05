@@ -131,20 +131,27 @@ func List() ([]*Account, error) {
 	return out, nil
 }
 
-// Save writes the metadata, creating the account directories.
-func (a *Account) Save() error {
+// EnsureDirs creates the account directories without registering it.
+func (a *Account) EnsureDirs() error {
 	if !ValidName(a.Provider) || !ValidName(a.Name) {
 		return fmt.Errorf("invalid account id %q", a.ID())
 	}
-	for _, d := range []string{a.Dir(), a.SecretsDir()} {
+	dirs := []string{a.Dir(), a.SecretsDir()}
+	if !a.Adopted {
+		dirs = append(dirs, a.HomeDir())
+	}
+	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
 	}
-	if !a.Adopted {
-		if err := os.MkdirAll(a.HomeDir(), 0o700); err != nil {
-			return err
-		}
+	return nil
+}
+
+// Save writes the metadata, creating the account directories.
+func (a *Account) Save() error {
+	if err := a.EnsureDirs(); err != nil {
+		return err
 	}
 	raw, err := json.MarshalIndent(a, "", "  ")
 	if err != nil {

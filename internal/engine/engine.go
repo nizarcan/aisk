@@ -23,6 +23,9 @@ const (
 	pausedRetry   = 15 * time.Minute
 	budgetRetry   = 30 * time.Minute
 	noWindowRetry = 5 * time.Minute
+	// postPingProbes is how often the usage endpoint is read after a ping
+	// before concluding that no window started.
+	postPingProbes = 4
 )
 
 // Options configure an Engine.
@@ -34,6 +37,9 @@ type Options struct {
 	Logger *slog.Logger
 	// OnUpdate is called after an account snapshot changes (exporters).
 	OnUpdate func()
+	// PostPingDelay spaces the re-reads of the usage endpoint after a ping,
+	// which can take a moment to show the new window (default 3s).
+	PostPingDelay time.Duration
 }
 
 // Snapshot is the latest known state of one account, for metrics.
@@ -62,6 +68,9 @@ func New(opts Options) *Engine {
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
+	}
+	if opts.PostPingDelay <= 0 {
+		opts.PostPingDelay = 3 * time.Second
 	}
 	return &Engine{opts: opts, snaps: map[string]Snapshot{}}
 }
@@ -240,6 +249,11 @@ func (e *Engine) judge(st *state.State, w window.Window, now time.Time, params w
 	}
 
 	if p := st.Pending; p != nil {
+		if p.ResetsAt.IsZero() && w.ResetsAt.After(p.PingAt) {
+			// The window of a ping the endpoint had not shown yet.
+			p.ResetsAt = w.ResetsAt
+			st.WindowResetsAt = w.ResetsAt
+		}
 		switch {
 		case !w.Unused() && w.ResetsAt.After(p.PingAt):
 			e.confirm(st, w.ResetsAt, now, "usage recorded", log)
@@ -306,8 +320,20 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 	}
 	log.Info("ping ok", attrs...)
 
-	// Read the new window back.
-	u, perr := p.Probe(ctx, a)
+	// Read the new window back; the endpoint can lag the ping slightly.
+	var u *window.Usage
+	var perr error
+	for attempt := 1; ; attempt++ {
+		u, perr = p.Probe(ctx, a)
+		if perr != nil || attempt >= postPingProbes || u.Session.ResetsAt.After(pingAt) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return minSleep
+		case <-time.After(e.opts.PostPingDelay):
+		}
+	}
 	now := e.now()
 	if perr != nil {
 		st.ProbeKnown, st.ProbeOK, st.ProbeError = true, false, "after ping: "+perr.Error()
@@ -322,8 +348,11 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 	}
 	resets := u.Session.ResetsAt
 	if resets.IsZero() || !resets.After(pingAt) {
+		// Remember the ping: a window that shows up later is this ping's
+		// window to confirm, not a projection to ping into again.
+		st.Pending = &state.Pending{PingAt: pingAt, CheckAt: p.ConfirmAt(pingAt)}
 		st.Reason = "no window after ping"
-		log.Warn("ping ok but the usage endpoint reports no running window")
+		log.Warn("ping ok but the usage endpoint reports no running window yet")
 		return noWindowRetry
 	}
 	st.WindowResetsAt, st.WindowConfirmed = resets, false

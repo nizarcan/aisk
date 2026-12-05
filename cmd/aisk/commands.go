@@ -84,8 +84,15 @@ func (a *app) login(ctx context.Context, args []string) error {
 	if *cli != "" {
 		acct.CLI = paths.Expand(*cli)
 	}
-	if err := acct.Save(); err != nil {
+	// A new account's metadata is written only after the login succeeds, so
+	// a running daemon never picks up a half-finished account.
+	if err := acct.EnsureDirs(); err != nil {
 		return err
+	}
+	if !isNew {
+		if err := acct.Save(); err != nil {
+			return err
+		}
 	}
 
 	opts := provider.LoginOptions{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr, ExtraArgs: extra}
@@ -101,6 +108,11 @@ func (a *app) login(ctx context.Context, args []string) error {
 			account.Remove(acct, true)
 		}
 		return err
+	}
+	if isNew {
+		if err := acct.Save(); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(a.stdout, "\nAccount %s ready (%s, model %s).\n", acct.ID(), mode(acct), provider.Model(p, acct))
 	for _, c := range p.Doctor(ctx, acct) {
