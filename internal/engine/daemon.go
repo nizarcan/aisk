@@ -97,7 +97,7 @@ func (e *Engine) loop(ctx context.Context, a *account.Account, p provider.Provid
 		if err != nil {
 			log.Error("cycle failed", "err", err)
 		} else {
-			log.Info("next check", "in", d.Round(time.Second), "state", Describe(st))
+			log.Info("next check", "in", d.Round(time.Second).String(), "at", time.Now().Add(d).UTC().Format(time.RFC3339), "state", Describe(st))
 		}
 		paused := state.Paused(a)
 		mtime := state.ModTime(a)
