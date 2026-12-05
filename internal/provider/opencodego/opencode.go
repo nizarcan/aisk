@@ -39,9 +39,11 @@ type adapter struct{}
 
 func init() { provider.Register(adapter{}) }
 
-func (adapter) ID() string           { return "opencode-go" }
-func (adapter) DisplayName() string  { return "OpenCode Go" }
-func (adapter) DefaultModel() string { return "opencode-go/deepseek-v4.1-flash" }
+func (adapter) ID() string          { return "opencode-go" }
+func (adapter) DisplayName() string { return "OpenCode Go" }
+
+// DefaultModel resolves per ping to the cheapest usable model (models.go).
+func (adapter) DefaultModel() string { return CheapestAlias }
 func (adapter) AdoptHint() string    { return "your normal OpenCode login and background service" }
 
 func (adapter) Params() window.Params {
@@ -177,6 +179,9 @@ type event struct {
 	} `json:"part"`
 }
 
+// Ping tries the account's model; with the "cheapest" alias it falls
+// through to the next cheapest model when one is refused (for example by
+// the workspace privacy setting).
 func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingResult, error) {
 	cli, err := provider.FindCLI(a, p.ID(), "opencode")
 	if err != nil {
@@ -185,6 +190,26 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 	if err := os.MkdirAll(a.WorkDir(), 0o700); err != nil {
 		return nil, err
 	}
+	models, err := candidates(ctx, a, cli, provider.Model(p, a))
+	if err != nil {
+		return nil, err
+	}
+	var errs []string
+	for _, m := range models {
+		res, err := pingOnce(ctx, a, cli, m.ID)
+		if err == nil {
+			res.Model = m.ID
+			return res, nil
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", m.ID, err))
+	}
+	return nil, errors.New(strings.Join(errs, "; "))
+}
+
+func pingOnce(ctx context.Context, a *account.Account, cli, model string) (*provider.PingResult, error) {
 	env := provider.Env(cli, envFor(a)...)
 	id := sessionID()
 	// Always remove the throwaway session, also after failures and timeouts.
@@ -201,7 +226,7 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 		"--archived",
 		"--format", "json",
 		"--title", "aisk",
-		"-m", provider.Model(p, a),
+		"-m", model,
 		"hi",
 	)...)
 	if err != nil {
@@ -300,6 +325,24 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 				d = "no OpenCode Go credential in `opencode auth list`"
 			}
 			checks = append(checks, provider.Check{Name: "login", OK: found, Detail: d})
+			alias := provider.Model(p, a)
+			if models, merr := candidates(ctx, a, cli, alias); merr != nil {
+				checks = append(checks, provider.Check{Name: "model", Detail: merr.Error()})
+			} else {
+				var names []string
+				for _, m := range models {
+					if m.Input > 0 {
+						names = append(names, fmt.Sprintf("%s ($%.2f/$%.2f per 1M, ~$%.5f/ping)", m.ID, m.Input, m.Output, m.PingCost()))
+					} else {
+						names = append(names, m.ID)
+					}
+				}
+				d := strings.Join(names, ", then ")
+				if alias == CheapestAlias {
+					d = "cheapest -> " + d
+				}
+				checks = append(checks, provider.Check{Name: "model", OK: true, Detail: d})
+			}
 		}
 	}
 	if _, err := readToken(a); err != nil {

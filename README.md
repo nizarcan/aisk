@@ -9,7 +9,7 @@ provider's own CLI, and otherwise stays asleep.
 | Provider | ID | Usage source | Ping | Default model |
 |---|---|---|---|---|
 | Claude (Pro/Max) | `claude` | OAuth usage endpoint (the data behind `/usage`) | `claude -p`, no tools, MCP or session persistence | `haiku` |
-| OpenCode Go | `opencode-go` | Go usage endpoint, read-only Console token | `opencode run` in an archived throwaway session, deleted afterwards | `opencode-go/deepseek-v4.1-flash` |
+| OpenCode Go | `opencode-go` | Go usage endpoint, read-only Console token | `opencode run` in an archived throwaway session, deleted afterwards | `cheapest` (alias) |
 | Codex (ChatGPT plan) | `codex` | ChatGPT usage endpoint (the data behind `/status`) | `codex exec --ephemeral`, read-only sandbox, low reasoning | `luna` (alias) |
 
 A typical idle account costs three requests per window: a usage check at the
@@ -62,8 +62,18 @@ Model aliases keep the cheapest model current without config changes. Claude
 Code resolves `haiku` itself. Codex has no aliases, so aisk resolves a bare
 family name (`luna`, `sol`, ...) on every ping to the newest listed,
 non-retiring `gpt-<version>-<family>` in the account's `codex debug models`
-catalog; `aisk doctor` shows the result (`luna -> gpt-6-luna`). A full model
-name is used as given.
+catalog; `aisk doctor` shows the result (`luna -> gpt-6-luna`).
+
+OpenCode Go defaults to `cheapest`: on every ping aisk takes the opencode-go
+models your installed OpenCode offers (`opencode models`), prices them from
+[models.dev](https://models.dev) (cached for a day, stale copy used when
+offline), skips deprecated, $0, `-free` and `-contributor` models (the latter
+train on requests and are refused unless the workspace allows that), and ranks
+the rest by the estimated cost of one ping. If a model is refused, the ping
+falls through to the next cheapest (up to three). `aisk doctor` lists the
+order with prices.
+
+A full model name is always used as given.
 
 ### How long logins last
 
