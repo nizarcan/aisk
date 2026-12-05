@@ -17,6 +17,7 @@ import (
 	"github.com/nizarcan/aisk/internal/provider"
 
 	_ "github.com/nizarcan/aisk/internal/provider/claude"
+	_ "github.com/nizarcan/aisk/internal/provider/codex"
 	_ "github.com/nizarcan/aisk/internal/provider/opencodego"
 )
 
@@ -29,7 +30,7 @@ Starts each subscription's next usage window as soon as the previous one ends,
 by sending a one-word prompt through the provider's own CLI.
 
 Usage:
-  aisk login -p <provider> -n <name> [--adopt] [--config-dir DIR] [--model M]
+  aisk login -p <provider> -n <name> [--adopt] [--config-dir DIR] [--model M] [-- CLI login args]
   aisk accounts
   aisk status [account...]
   aisk ping <account> [--force]

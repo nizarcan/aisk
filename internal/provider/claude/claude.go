@@ -261,7 +261,7 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 	}
 	fmt.Fprintf(opts.Stdout, "Starting Claude Code login for %s (config dir %s)\n", a.ID(), configDir(a))
 	env := provider.Env(cli, envFor(a)...)
-	if err := provider.RunInteractive(ctx, opts, configDir(a), env, cli, "auth", "login"); err != nil {
+	if err := provider.RunInteractive(ctx, opts, configDir(a), env, cli, append([]string{"auth", "login"}, opts.ExtraArgs...)...); err != nil {
 		return fmt.Errorf("claude auth login: %w", err)
 	}
 	if _, err := readCredentials(a); err != nil {

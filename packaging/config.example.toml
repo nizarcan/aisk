@@ -19,6 +19,7 @@ interval = "30s"
 [cli]
 # claude = "/home/linuxbrew/.linuxbrew/bin/claude"
 # opencode-go = "~/.opencode/bin/opencode"
+# codex = "/home/linuxbrew/.linuxbrew/bin/codex"
 
 [log]
 # "json" (default) or "text".

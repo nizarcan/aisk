@@ -33,6 +33,13 @@ func (a *app) login(ctx context.Context, args []string) error {
 	model := fs.String("model", "", "ping model")
 	cli := fs.String("cli", "", "provider CLI path")
 	tokenFile := fs.String("usage-token-file", "", "read the usage token from this file")
+	var extra []string
+	for i, arg := range args {
+		if arg == "--" {
+			args, extra = args[:i], args[i+1:]
+			break
+		}
+	}
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -81,7 +88,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 		return err
 	}
 
-	opts := provider.LoginOptions{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr}
+	opts := provider.LoginOptions{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr, ExtraArgs: extra}
 	if *tokenFile != "" {
 		raw, err := os.ReadFile(paths.Expand(*tokenFile))
 		if err != nil {
@@ -284,7 +291,8 @@ func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
 			}
 			fmt.Fprintf(tw, "  %s\t%s\tresets %s%s\n", w.Name, used, fmtWhen(w.ResetsAt), extra)
 		}
-		if perr == nil {
+		// While a ping awaits confirmation the raw verdict is misleading.
+		if perr == nil && st.Pending == nil {
 			d := window.Decide(pr.usage.Session, time.Now(), p.Params())
 			fmt.Fprintf(tw, "  now\t%s\n", d)
 		}

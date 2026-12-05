@@ -42,6 +42,9 @@ type LoginOptions struct {
 	Stdout, Stderr io.Writer
 	// UsageToken, when set, is stored instead of prompting for it.
 	UsageToken string
+	// ExtraArgs are passed to the provider CLI's login command
+	// (`aisk login ... -- --device-auth`).
+	ExtraArgs []string
 }
 
 // Check is one doctor result.

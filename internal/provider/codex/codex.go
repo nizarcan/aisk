@@ -1,0 +1,346 @@
+// Package codex is the Codex (ChatGPT plan) adapter.
+//
+// Usage comes from the ChatGPT backend usage endpoint the Codex CLI reads
+// for /status, authenticated with the login's access token (read-only):
+// primary_window is the 5-hour session window, secondary_window the weekly
+// one. Pings run `codex exec --ephemeral` (no session files) in a read-only
+// sandbox; the CLI refreshes the token as it runs. aisk never writes
+// auth.json.
+package codex
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/paths"
+	"github.com/nizarcan/aisk/internal/provider"
+	"github.com/nizarcan/aisk/internal/window"
+)
+
+const (
+	defaultUsageURL = "https://chatgpt.com/backend-api/wham/usage"
+	pingTimeout     = 3 * time.Minute
+	tokenSkew       = time.Minute
+	prompt          = "Reply with one word: hi"
+)
+
+type adapter struct{}
+
+func init() { provider.Register(adapter{}) }
+
+func (adapter) ID() string           { return "codex" }
+func (adapter) DisplayName() string  { return "Codex" }
+func (adapter) DefaultModel() string { return "gpt-6-luna" }
+func (adapter) AdoptHint() string    { return "~/.codex (the Codex CLI's default login)" }
+
+func (adapter) Params() window.Params {
+	return window.Params{Length: 5 * time.Hour, Grace: time.Minute, Slack: 5 * time.Minute}
+}
+
+// ConfirmAt: Codex reports exact window ends but whole-percent usage, so a
+// fresh window reads 0%; after a few minutes a projection has visibly moved.
+func (adapter) ConfirmAt(pingAt time.Time) time.Time { return pingAt.Add(15 * time.Minute) }
+
+func usageURL() string {
+	if u := os.Getenv("AISK_CODEX_USAGE_URL"); u != "" {
+		return u
+	}
+	return defaultUsageURL
+}
+
+func defaultDir() string { return filepath.Join(paths.Home(), ".codex") }
+
+func codexHome(a *account.Account) string {
+	if !a.Adopted {
+		return a.HomeDir()
+	}
+	if d := a.AdoptedDir(); d != "" {
+		return d
+	}
+	return defaultDir()
+}
+
+func envFor(a *account.Account) []string {
+	dir := codexHome(a)
+	if dir == defaultDir() {
+		return nil
+	}
+	return []string{"CODEX_HOME=" + dir}
+}
+
+type authFile struct {
+	AuthMode string `json:"auth_mode"`
+	Tokens   *struct {
+		AccessToken string `json:"access_token"`
+		AccountID   string `json:"account_id"`
+	} `json:"tokens"`
+}
+
+type claims struct {
+	Exp  int64 `json:"exp"`
+	Auth struct {
+		Plan string `json:"chatgpt_plan_type"`
+	} `json:"https://api.openai.com/auth"`
+}
+
+// decodeClaims reads a JWT payload without verifying it (expiry and plan
+// are informational; the server is the authority).
+func decodeClaims(jwt string) (*claims, error) {
+	parts := strings.Split(jwt, ".")
+	if len(parts) != 3 {
+		return nil, errors.New("access token is not a JWT")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return nil, err
+	}
+	var c claims
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+type login struct {
+	token, accountID string
+	claims           *claims
+}
+
+func readLogin(a *account.Account) (*login, error) {
+	path := filepath.Join(codexHome(a), "auth.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s missing", provider.ErrNotLoggedIn, path)
+	}
+	var f authFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", provider.ErrNotLoggedIn, path, err)
+	}
+	if f.Tokens == nil || f.Tokens.AccessToken == "" {
+		return nil, fmt.Errorf("%w: no ChatGPT login in %s (an API key login has no subscription windows)", provider.ErrNotLoggedIn, path)
+	}
+	l := &login{token: f.Tokens.AccessToken, accountID: f.Tokens.AccountID}
+	l.claims, _ = decodeClaims(l.token)
+	return l, nil
+}
+
+func (l *login) expired() bool {
+	return l.claims != nil && l.claims.Exp > 0 && !time.Now().Add(tokenSkew).Before(time.Unix(l.claims.Exp, 0))
+}
+
+type usageWindow struct {
+	UsedPercent        *float64 `json:"used_percent"`
+	LimitWindowSeconds int64    `json:"limit_window_seconds"`
+	ResetAt            int64    `json:"reset_at"`
+}
+
+type usageResponse struct {
+	RateLimit *struct {
+		LimitReached bool         `json:"limit_reached"`
+		Primary      *usageWindow `json:"primary_window"`
+		Secondary    *usageWindow `json:"secondary_window"`
+	} `json:"rate_limit"`
+	RateLimitReachedType *string `json:"rate_limit_reached_type"`
+}
+
+func convert(name string, u *usageWindow) window.Window {
+	w := window.Window{Name: name}
+	if u == nil {
+		return w
+	}
+	if u.ResetAt > 0 {
+		w.ResetsAt = time.Unix(u.ResetAt, 0)
+	}
+	if u.UsedPercent != nil {
+		w.UsedPercent, w.HasUsed = *u.UsedPercent, true
+	}
+	w.Limited = w.HasUsed && w.UsedPercent >= 100
+	return w
+}
+
+func (adapter) Probe(ctx context.Context, a *account.Account) (*window.Usage, error) {
+	l, err := readLogin(a)
+	if err != nil {
+		return nil, err
+	}
+	if l.expired() {
+		return nil, provider.ErrAuthExpired
+	}
+	headers := map[string]string{"Authorization": "Bearer " + l.token}
+	if l.accountID != "" {
+		headers["ChatGPT-Account-Id"] = l.accountID
+	}
+	var resp usageResponse
+	err = provider.GetJSON(ctx, usageURL(), headers, &resp)
+	var he *provider.HTTPError
+	if errors.As(err, &he) && he.Status == 401 {
+		return nil, provider.ErrAuthExpired
+	}
+	if err != nil {
+		return nil, err
+	}
+	if resp.RateLimit == nil {
+		return nil, errors.New("usage endpoint: unexpected response shape (no rate_limit)")
+	}
+	u := &window.Usage{Session: convert("five_hour", resp.RateLimit.Primary)}
+	if resp.RateLimit.Secondary != nil {
+		u.Others = append(u.Others, convert("weekly", resp.RateLimit.Secondary))
+	}
+	if resp.RateLimit.LimitReached {
+		kind := ""
+		if resp.RateLimitReachedType != nil {
+			kind = strings.ToLower(*resp.RateLimitReachedType)
+		}
+		// Unknown kinds count against the session window: never ping into
+		// a reported limit.
+		if kind == "" || strings.Contains(kind, "primary") || strings.Contains(kind, "five") {
+			u.Session.Limited = true
+		}
+	}
+	return u, nil
+}
+
+type event struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Error   *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+	Item *struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"item"`
+}
+
+func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingResult, error) {
+	cli, err := provider.FindCLI(a, p.ID(), "codex")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(a.WorkDir(), 0o700); err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	res, err := provider.Run(ctx, pingTimeout, a.WorkDir(), provider.Env(cli, envFor(a)...), cli,
+		"exec",
+		"--ephemeral",
+		"--skip-git-repo-check",
+		"--ignore-user-config",
+		"--ignore-rules",
+		"--sandbox", "read-only",
+		"--model", provider.Model(p, a),
+		"-c", "model_reasoning_effort=low",
+		"--json",
+		prompt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var reply, errMsg string
+	completed := false
+	sc := bufio.NewScanner(strings.NewReader(res.Stdout))
+	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	for sc.Scan() {
+		var ev event
+		if json.Unmarshal(sc.Bytes(), &ev) != nil {
+			continue
+		}
+		switch ev.Type {
+		case "item.completed":
+			if ev.Item != nil && ev.Item.Type == "agent_message" {
+				reply = ev.Item.Text
+			}
+		case "turn.completed":
+			completed = true
+		case "turn.failed", "error":
+			switch {
+			case ev.Error != nil && ev.Error.Message != "":
+				errMsg = ev.Error.Message
+			case ev.Message != "":
+				errMsg = ev.Message
+			default:
+				errMsg = ev.Type
+			}
+		}
+	}
+	if res.ExitCode != 0 || errMsg != "" || !completed {
+		detail := errMsg
+		if detail == "" {
+			detail = provider.Clean(res.Stderr)
+		}
+		return nil, fmt.Errorf("codex exited %d: %s", res.ExitCode, provider.Tail(detail, 300))
+	}
+	return &provider.PingResult{Reply: provider.Tail(strings.TrimSpace(reply), 200), Duration: time.Since(start)}, nil
+}
+
+func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.LoginOptions) error {
+	if a.Adopted {
+		if _, err := readLogin(a); err != nil {
+			return fmt.Errorf("%w; log in with `codex login` first, or drop --adopt for a separate login", err)
+		}
+		return nil
+	}
+	cli, err := provider.FindCLI(a, p.ID(), "codex")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(opts.Stdout, "Starting Codex login for %s (CODEX_HOME %s)\n", a.ID(), codexHome(a))
+	args := append([]string{"login"}, opts.ExtraArgs...)
+	if err := provider.RunInteractive(ctx, opts, codexHome(a), provider.Env(cli, envFor(a)...), cli, args...); err != nil {
+		return fmt.Errorf("codex login: %w", err)
+	}
+	if _, err := readLogin(a); err != nil {
+		return fmt.Errorf("login finished but %w", err)
+	}
+	return nil
+}
+
+func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Check {
+	var checks []provider.Check
+	cli, err := provider.FindCLI(a, p.ID(), "codex")
+	if err != nil {
+		checks = append(checks, provider.Check{Name: "cli", Detail: err.Error()})
+	} else {
+		res, rerr := provider.Run(ctx, 30*time.Second, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "--version")
+		ok := rerr == nil && res.ExitCode == 0
+		detail := cli
+		if res != nil {
+			detail += " " + provider.Clean(res.Stdout)
+		}
+		checks = append(checks, provider.Check{Name: "cli", OK: ok, Detail: detail})
+	}
+	l, err := readLogin(a)
+	if err != nil {
+		checks = append(checks, provider.Check{Name: "login", Detail: err.Error()})
+		return checks
+	}
+	detail := codexHome(a)
+	if l.claims != nil && l.claims.Auth.Plan != "" {
+		detail += " (" + l.claims.Auth.Plan + ")"
+	}
+	checks = append(checks, provider.Check{Name: "login", OK: true, Detail: detail})
+	u, err := p.Probe(ctx, a)
+	switch {
+	case errors.Is(err, provider.ErrAuthExpired):
+		checks = append(checks, provider.Check{Name: "usage", OK: true, Detail: "access token expired; the next ping refreshes it"})
+	case err != nil:
+		checks = append(checks, provider.Check{Name: "usage", Detail: err.Error()})
+	default:
+		reset := "-"
+		if !u.Session.ResetsAt.IsZero() {
+			reset = u.Session.ResetsAt.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		checks = append(checks, provider.Check{Name: "usage", OK: true,
+			Detail: fmt.Sprintf("five_hour %.0f%% used, resets %s", u.Session.UsedPercent, reset)})
+	}
+	return checks
+}

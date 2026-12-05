@@ -10,7 +10,7 @@ provider's own CLI, and otherwise stays asleep.
 |---|---|---|---|---|
 | Claude (Pro/Max) | `claude` | OAuth usage endpoint (the data behind `/usage`) | `claude -p`, no tools, MCP or session persistence | `haiku` |
 | OpenCode Go | `opencode-go` | Go usage endpoint, read-only Console token | `opencode run` in an archived throwaway session, deleted afterwards | `opencode-go/deepseek-v4.1-flash` |
-| Codex (ChatGPT) | `codex` | planned | | |
+| Codex (ChatGPT plan) | `codex` | ChatGPT usage endpoint (the data behind `/status`) | `codex exec --ephemeral`, read-only sandbox, low reasoning | `gpt-6-luna` |
 
 A typical idle account costs three requests per window: a usage check at the
 boundary, the ping, and a confirmation.
@@ -37,6 +37,8 @@ aisk login -p claude -n work                 # fresh, separate Claude Code login
 aisk login -p claude -n personal --adopt     # reuse ~/.claude
 aisk login -p opencode-go -n personal --adopt   # reuse your OpenCode login; asks for the usage token
 aisk login -p opencode-go -n alt             # separate OpenCode login + usage token
+aisk login -p codex -n personal --adopt      # reuse ~/.codex
+aisk login -p codex -n work -- --device-auth # separate login; args after -- go to `codex login`
 aisk accounts
 aisk remove claude:work [--purge]
 ```
@@ -47,6 +49,7 @@ How managed logins are isolated:
 |---|---|
 | `claude` | `CLAUDE_CONFIG_DIR=<account>/home` |
 | `opencode-go` | `XDG_{DATA,CONFIG,STATE,CACHE}_HOME` under `<account>/home`, plus `opencode --standalone` (private server, not the shared background service) |
+| `codex` | `CODEX_HOME=<account>/home` |
 
 OpenCode Go additionally needs a **read-only OpenCode Console token** for the
 usage endpoint. `aisk login` prompts for it (hidden input), or takes
@@ -93,8 +96,9 @@ window into one of these states:
 
 After a ping, aisk reads the window back. A window with recorded usage is
 anchored. A window still at 0% might be a projection, so aisk re-checks once
-the two can be told apart: 15 minutes later for OpenCode Go, and just past the
-next full hour for Claude (Claude rounds window ends to the hour). If the end
+the two can be told apart: 15 minutes later for OpenCode Go and Codex (Codex
+reports whole percents, so a fresh window reads 0%), and just past the next
+full hour for Claude (Claude rounds window ends to the hour). If the end
 time stayed put, the window is **confirmed**. If it moved, the ping did not
 anchor a window, and aisk tries again.
 
@@ -103,8 +107,8 @@ Guardrails:
 - at most `max_pings_per_window` (default 3) unconfirmed pings per 5 hours;
 - no ping while the provider reports the limit as reached;
 - exponential backoff on failures (usage checks 2 min → 30 min, pings 5 min → 60 min);
-- an expired Claude access token is routine: aisk trusts the last known window
-  until it ends, then pings, which makes Claude Code refresh the token.
+- an expired Claude or Codex access token is routine: aisk trusts the last
+  known window until it ends, then pings, which makes the CLI refresh the token.
 
 ## Configuration
 

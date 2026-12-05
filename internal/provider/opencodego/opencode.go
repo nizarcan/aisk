@@ -244,7 +244,7 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 		}
 		fmt.Fprintf(opts.Stdout, "Starting OpenCode login for %s (isolated under %s)\n", a.ID(), a.HomeDir())
 		env := provider.Env(cli, envFor(a)...)
-		if err := provider.RunInteractive(ctx, opts, a.HomeDir(), env, cli, cliArgs(a, "auth", "login", "opencode-go")...); err != nil {
+		if err := provider.RunInteractive(ctx, opts, a.HomeDir(), env, cli, cliArgs(a, append([]string{"auth", "login", "opencode-go"}, opts.ExtraArgs...)...)...); err != nil {
 			return fmt.Errorf("opencode auth login: %w", err)
 		}
 	}
