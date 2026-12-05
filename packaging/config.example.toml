@@ -1,0 +1,26 @@
+# aisk configuration: ~/.config/aisk/config.toml (optional; these are the
+# defaults unless noted). Accounts are not configured here: add them with
+# `aisk login -p <provider> -n <name>`.
+
+[engine]
+# Never send more than this many unconfirmed pings per 5-hour period,
+# whatever the provider reports.
+max_pings_per_window = 3
+
+[metrics]
+# Prometheus /metrics endpoint; empty disables (default).
+listen = "127.0.0.1:9877"
+# node_exporter textfile collector output; empty disables (default).
+# textfile = "/var/lib/keepalive-metrics/aisk.prom"
+# How often the textfile is rewritten (it is also rewritten on every change).
+interval = "30s"
+
+# Provider CLI paths, when they are not on PATH or in the usual locations.
+[cli]
+# claude = "/home/linuxbrew/.linuxbrew/bin/claude"
+# opencode-go = "~/.opencode/bin/opencode"
+
+[log]
+# "json" (default) or "text".
+format = "json"
+level = "info"

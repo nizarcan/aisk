@@ -1,0 +1,239 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/provider"
+	"github.com/nizarcan/aisk/internal/state"
+	"github.com/nizarcan/aisk/internal/window"
+)
+
+// fake simulates a provider whose window is anchored by pings.
+type fake struct {
+	t       *testing.T
+	clock   *time.Time
+	resets  time.Time // current anchored window end; zero = none
+	used    float64
+	anchors bool // whether a ping anchors a window
+	probeFn func() (*window.Usage, error)
+	pingErr error
+	pings   int
+	probes  int
+}
+
+func (f *fake) ID() string           { return "fake" }
+func (f *fake) DisplayName() string  { return "Fake" }
+func (f *fake) DefaultModel() string { return "m" }
+func (f *fake) AdoptHint() string    { return "" }
+func (f *fake) Params() window.Params {
+	return window.Params{Length: 5 * time.Hour, Grace: time.Minute, Slack: 5 * time.Minute}
+}
+func (f *fake) ConfirmAt(p time.Time) time.Time { return p.Add(15 * time.Minute) }
+func (f *fake) Login(context.Context, *account.Account, provider.LoginOptions) error {
+	return nil
+}
+func (f *fake) Doctor(context.Context, *account.Account) []provider.Check { return nil }
+
+func (f *fake) Probe(context.Context, *account.Account) (*window.Usage, error) {
+	f.probes++
+	if f.probeFn != nil {
+		return f.probeFn()
+	}
+	now := *f.clock
+	if f.resets.IsZero() || !now.Before(f.resets) {
+		// Unanchored: the endpoint projects a full window from now.
+		return &window.Usage{Session: window.Window{ResetsAt: now.Add(5 * time.Hour), HasUsed: true}}, nil
+	}
+	return &window.Usage{Session: window.Window{ResetsAt: f.resets, UsedPercent: f.used, HasUsed: true}}, nil
+}
+
+func (f *fake) Ping(context.Context, *account.Account) (*provider.PingResult, error) {
+	f.pings++
+	if f.pingErr != nil {
+		return nil, f.pingErr
+	}
+	now := *f.clock
+	if f.anchors && (f.resets.IsZero() || !now.Before(f.resets)) {
+		f.resets = now.Add(5 * time.Hour)
+		f.used = 0
+	}
+	return &provider.PingResult{Reply: "Hi"}, nil
+}
+
+func setup(t *testing.T) (*Engine, *account.Account, *time.Time) {
+	t.Helper()
+	t.Setenv("AISK_HOME", t.TempDir())
+	a := &account.Account{Provider: "fake", Name: "test", CreatedAt: time.Now()}
+	if err := a.Save(); err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Date(2026, 12, 5, 14, 0, 30, 0, time.UTC)
+	e := New(Options{Now: func() time.Time { return clock }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	return e, a, &clock
+}
+
+func step(t *testing.T, e *Engine, a *account.Account, f *fake, clock *time.Time) (time.Duration, *state.State) {
+	t.Helper()
+	d, st, err := e.Step(context.Background(), a, f, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, st
+}
+
+func TestUnanchoredPingThenConfirm(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &fake{t: t, clock: clock, anchors: true}
+
+	d, st := step(t, e, a, f, clock)
+	if f.pings != 1 || st.Pending == nil || st.WindowConfirmed {
+		t.Fatalf("first step: pings=%d pending=%v confirmed=%v", f.pings, st.Pending, st.WindowConfirmed)
+	}
+	if d != 15*time.Minute {
+		t.Fatalf("should re-check at the confirmation time, got %s", d)
+	}
+
+	// Halfway to the confirmation time nothing happens.
+	*clock = clock.Add(5 * time.Minute)
+	_, st = step(t, e, a, f, clock)
+	if f.pings != 1 || st.Reason != "confirming" {
+		t.Fatalf("mid-confirm: pings=%d reason=%s", f.pings, st.Reason)
+	}
+
+	*clock = clock.Add(10 * time.Minute)
+	d, st = step(t, e, a, f, clock)
+	if f.pings != 1 || !st.WindowConfirmed || st.Pending != nil {
+		t.Fatalf("confirm: pings=%d confirmed=%v pending=%v", f.pings, st.WindowConfirmed, st.Pending)
+	}
+	want := f.resets.Add(time.Minute).Sub(*clock)
+	if d != want {
+		t.Fatalf("sleep %s, want %s", d, want)
+	}
+
+	// Still unused an hour later: the confirmed window is trusted.
+	*clock = clock.Add(time.Hour)
+	_, st = step(t, e, a, f, clock)
+	if f.pings != 1 || st.Reason != string(window.ReasonActive) {
+		t.Fatalf("trusted window re-pinged: pings=%d reason=%s", f.pings, st.Reason)
+	}
+
+	// At the boundary it pings again.
+	*clock = f.resets.Add(time.Minute)
+	step(t, e, a, f, clock)
+	if f.pings != 2 {
+		t.Fatalf("no ping at the boundary: pings=%d", f.pings)
+	}
+}
+
+func TestPingThatNeverAnchorsIsBudgeted(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &fake{t: t, clock: clock, anchors: false}
+	for i := 0; i < 10; i++ {
+		d, _ := step(t, e, a, f, clock)
+		*clock = clock.Add(d)
+	}
+	if f.pings != 3 {
+		t.Fatalf("pings=%d, want the budget of 3", f.pings)
+	}
+	st, _ := state.Load(a)
+	if st.Reason != "ping budget exhausted" {
+		t.Fatalf("reason=%s", st.Reason)
+	}
+}
+
+func TestUsageAfterPingConfirmsImmediately(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &fake{t: t, clock: clock, anchors: true}
+	f.probeFn = func() (*window.Usage, error) {
+		if f.pings == 0 {
+			return &window.Usage{Session: window.Window{}}, nil
+		}
+		return &window.Usage{Session: window.Window{ResetsAt: f.resets, UsedPercent: 0.2, HasUsed: true}}, nil
+	}
+	_, st := step(t, e, a, f, clock)
+	if f.pings != 1 || !st.WindowConfirmed || st.Pending != nil {
+		t.Fatalf("pings=%d confirmed=%v pending=%v", f.pings, st.WindowConfirmed, st.Pending)
+	}
+}
+
+func TestActiveWindowNoPing(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &fake{t: t, clock: clock, resets: clock.Add(2 * time.Hour), used: 40}
+	d, st := step(t, e, a, f, clock)
+	if f.pings != 0 || !st.WindowConfirmed || d != 2*time.Hour+time.Minute {
+		t.Fatalf("pings=%d confirmed=%v d=%s", f.pings, st.WindowConfirmed, d)
+	}
+}
+
+func TestAuthExpired(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &fake{t: t, clock: clock, anchors: true}
+	f.probeFn = func() (*window.Usage, error) { return nil, provider.ErrAuthExpired }
+
+	// Known window still running: wait for it.
+	st := &state.State{WindowResetsAt: clock.Add(time.Hour), WindowConfirmed: true}
+	if err := state.Save(a, st); err != nil {
+		t.Fatal(err)
+	}
+	d, got := step(t, e, a, f, clock)
+	if f.pings != 0 || d != time.Hour+time.Minute || !got.ProbeOK {
+		t.Fatalf("pings=%d d=%s probeOK=%v", f.pings, d, got.ProbeOK)
+	}
+
+	// Past the boundary: ping (the CLI refreshes the token).
+	*clock = clock.Add(time.Hour + 2*time.Minute)
+	step(t, e, a, f, clock)
+	if f.pings != 1 {
+		t.Fatalf("expected a ping after the boundary, pings=%d", f.pings)
+	}
+}
+
+func TestProbeFailureBacksOff(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &fake{t: t, clock: clock}
+	f.probeFn = func() (*window.Usage, error) { return nil, errors.New("boom") }
+	var ds []time.Duration
+	for i := 0; i < 6; i++ {
+		d, st := step(t, e, a, f, clock)
+		if st.ProbeOK {
+			t.Fatal("probe should be failing")
+		}
+		ds = append(ds, d)
+	}
+	if f.pings != 0 {
+		t.Fatal("must not ping while the usage check fails")
+	}
+	want := []time.Duration{2, 4, 8, 16, 30, 30}
+	for i, w := range want {
+		if ds[i] != w*time.Minute {
+			t.Fatalf("backoff %v, want %v minutes", ds, want)
+		}
+	}
+}
+
+func TestPingFailure(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &fake{t: t, clock: clock, pingErr: errors.New("not logged in")}
+	d, st := step(t, e, a, f, clock)
+	if st.PingOK || !st.PingKnown || d != 5*time.Minute {
+		t.Fatalf("pingOK=%v d=%s", st.PingOK, d)
+	}
+}
+
+func TestPaused(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &fake{t: t, clock: clock}
+	os.MkdirAll(a.StateDir(), 0o700)
+	os.WriteFile(state.PausedFile(a), nil, 0o600)
+	d, st := step(t, e, a, f, clock)
+	if f.probes != 0 || st.Reason != "paused" || d != pausedRetry {
+		t.Fatalf("probes=%d reason=%s d=%s", f.probes, st.Reason, d)
+	}
+}

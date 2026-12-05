@@ -1,0 +1,312 @@
+// Package claude is the Claude (Pro/Max subscription) adapter.
+//
+// Usage comes from the OAuth usage endpoint Claude Code's /usage reads,
+// authenticated with the login's access token (read-only). Pings run through
+// the Claude Code CLI (`claude -p`) with no tools, MCP servers, settings, or
+// session persistence, so they never show up in history; the CLI refreshes
+// the token as it runs. aisk never writes the credentials file.
+package claude
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/paths"
+	"github.com/nizarcan/aisk/internal/provider"
+	"github.com/nizarcan/aisk/internal/window"
+)
+
+const (
+	defaultUsageURL = "https://api.anthropic.com/api/oauth/usage"
+	pingTimeout     = 3 * time.Minute
+	tokenSkew       = time.Minute
+)
+
+type adapter struct{}
+
+func init() { provider.Register(adapter{}) }
+
+func (adapter) ID() string           { return "claude" }
+func (adapter) DisplayName() string  { return "Claude" }
+func (adapter) DefaultModel() string { return "haiku" }
+func (adapter) AdoptHint() string    { return "~/.claude (Claude Code's default login)" }
+
+// Params: Claude floors reported window ends to the hour, projections
+// included, so an unused window may look up to an hour shorter than five
+// hours; the slack covers that.
+func (adapter) Params() window.Params {
+	return window.Params{Length: 5 * time.Hour, Grace: time.Minute, Slack: 65 * time.Minute}
+}
+
+// ConfirmAt: Claude reports window ends on the hour, and a projected
+// (unanchored) window floors the same way, so the two only become
+// distinguishable once the projection crosses the next hour.
+func (adapter) ConfirmAt(pingAt time.Time) time.Time {
+	return pingAt.Truncate(time.Hour).Add(65 * time.Minute)
+}
+
+func usageURL() string {
+	if u := os.Getenv("AISK_CLAUDE_USAGE_URL"); u != "" {
+		return u
+	}
+	return defaultUsageURL
+}
+
+// configDir is the Claude Code configuration directory of the account.
+func configDir(a *account.Account) string {
+	if !a.Adopted {
+		return a.HomeDir()
+	}
+	if d := a.AdoptedDir(); d != "" {
+		return d
+	}
+	return filepath.Join(paths.Home(), ".claude")
+}
+
+// envFor points the CLI at the account's configuration directory. The
+// default directory is left implicit so Claude Code behaves exactly as it
+// does interactively.
+func envFor(a *account.Account) []string {
+	dir := configDir(a)
+	if dir == filepath.Join(paths.Home(), ".claude") {
+		return nil
+	}
+	return []string{"CLAUDE_CONFIG_DIR=" + dir}
+}
+
+type credentials struct {
+	OAuth struct {
+		AccessToken      string  `json:"accessToken"`
+		ExpiresAt        float64 `json:"expiresAt"`
+		SubscriptionType string  `json:"subscriptionType"`
+	} `json:"claudeAiOauth"`
+}
+
+func readCredentials(a *account.Account) (*credentials, error) {
+	path := filepath.Join(configDir(a), ".credentials.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", provider.ErrNotLoggedIn, path, errors.Unwrap(err))
+	}
+	var c credentials
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, fmt.Errorf("%w: %s: %v", provider.ErrNotLoggedIn, path, err)
+	}
+	if c.OAuth.AccessToken == "" {
+		return nil, fmt.Errorf("%w: no OAuth login in %s", provider.ErrNotLoggedIn, path)
+	}
+	return &c, nil
+}
+
+func token(a *account.Account) (string, error) {
+	c, err := readCredentials(a)
+	if err != nil {
+		return "", err
+	}
+	if c.OAuth.ExpiresAt > 0 {
+		exp := time.UnixMilli(int64(c.OAuth.ExpiresAt))
+		if !time.Now().Add(tokenSkew).Before(exp) {
+			return "", provider.ErrAuthExpired
+		}
+	}
+	return c.OAuth.AccessToken, nil
+}
+
+type usageWindow struct {
+	Utilization        *float64 `json:"utilization"`
+	UtilizationPrecise *float64 `json:"utilization_precise"`
+	ResetsAt           string   `json:"resets_at"`
+	LockedReason       any      `json:"locked_reason"`
+}
+
+type usageResponse struct {
+	FiveHour       *usageWindow `json:"five_hour"`
+	SevenDay       *usageWindow `json:"seven_day"`
+	SevenDayOpus   *usageWindow `json:"seven_day_opus"`
+	SevenDaySonnet *usageWindow `json:"seven_day_sonnet"`
+}
+
+func convert(name string, u *usageWindow) window.Window {
+	w := window.Window{Name: name}
+	if u == nil {
+		return w
+	}
+	w.ResetsAt = provider.ParseTime(u.ResetsAt)
+	switch {
+	case u.UtilizationPrecise != nil:
+		w.UsedPercent, w.HasUsed = *u.UtilizationPrecise, true
+	case u.Utilization != nil:
+		w.UsedPercent, w.HasUsed = *u.Utilization, true
+	}
+	w.Limited = (u.LockedReason != nil && u.LockedReason != "") || (w.HasUsed && w.UsedPercent >= 100)
+	return w
+}
+
+func (adapter) Probe(ctx context.Context, a *account.Account) (*window.Usage, error) {
+	tok, err := token(a)
+	if err != nil {
+		return nil, err
+	}
+	var resp usageResponse
+	err = provider.GetJSON(ctx, usageURL(), map[string]string{
+		"Authorization":  "Bearer " + tok,
+		"anthropic-beta": "oauth-2025-04-20",
+	}, &resp)
+	var he *provider.HTTPError
+	if errors.As(err, &he) && he.Status == 401 {
+		return nil, provider.ErrAuthExpired
+	}
+	if err != nil {
+		return nil, err
+	}
+	u := &window.Usage{Session: convert("five_hour", resp.FiveHour)}
+	for _, o := range []struct {
+		name string
+		w    *usageWindow
+	}{{"seven_day", resp.SevenDay}, {"seven_day_opus", resp.SevenDayOpus}, {"seven_day_sonnet", resp.SevenDaySonnet}} {
+		if o.w != nil {
+			u.Others = append(u.Others, convert(o.name, o.w))
+		}
+	}
+	return u, nil
+}
+
+var nonAlnum = regexp.MustCompile(`[^A-Za-z0-9]`)
+
+// removeProjectDir drops the per-project directory Claude Code creates for
+// the ping working directory (it holds only an empty memory folder).
+func removeProjectDir(a *account.Account) {
+	key := nonAlnum.ReplaceAllString(a.WorkDir(), "-")
+	target := filepath.Join(configDir(a), "projects", key)
+	if fi, err := os.Stat(target); err == nil && fi.IsDir() {
+		os.RemoveAll(target)
+	}
+}
+
+type pingOutput struct {
+	Result       string   `json:"result"`
+	IsError      bool     `json:"is_error"`
+	TotalCostUSD *float64 `json:"total_cost_usd"`
+}
+
+func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingResult, error) {
+	cli, err := provider.FindCLI(a, p.ID(), "claude")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(a.WorkDir(), 0o700); err != nil {
+		return nil, err
+	}
+	defer removeProjectDir(a)
+	env := provider.Env(cli, append(envFor(a),
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+		"DISABLE_AUTOUPDATER=1",
+	)...)
+	start := time.Now()
+	res, err := provider.Run(ctx, pingTimeout, a.WorkDir(), env, cli,
+		"-p",
+		"--model", provider.Model(p, a),
+		"--no-session-persistence",
+		"--tools", "",
+		"--strict-mcp-config",
+		"--setting-sources", "",
+		"--disable-slash-commands",
+		"--system-prompt", "Reply with one word.",
+		"--output-format", "json",
+		"hi",
+	)
+	if err != nil {
+		return nil, err
+	}
+	var out pingOutput
+	if jerr := json.Unmarshal([]byte(provider.Clean(res.Stdout)), &out); jerr != nil {
+		detail := provider.Clean(res.Stderr)
+		if detail == "" {
+			detail = provider.Clean(res.Stdout)
+		}
+		return nil, fmt.Errorf("claude exited %d: %s", res.ExitCode, provider.Tail(detail, 300))
+	}
+	if res.ExitCode != 0 || out.IsError {
+		detail := out.Result
+		if detail == "" {
+			detail = provider.Clean(res.Stderr)
+		}
+		return nil, fmt.Errorf("claude exited %d: %s", res.ExitCode, provider.Tail(detail, 300))
+	}
+	return &provider.PingResult{
+		Reply:    provider.Tail(strings.TrimSpace(out.Result), 200),
+		CostUSD:  out.TotalCostUSD,
+		Duration: time.Since(start),
+	}, nil
+}
+
+func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.LoginOptions) error {
+	if a.Adopted {
+		if _, err := readCredentials(a); err != nil {
+			return fmt.Errorf("%w; log in with `claude auth login` first, or drop --adopt for a separate login", err)
+		}
+		return nil
+	}
+	cli, err := provider.FindCLI(a, p.ID(), "claude")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(opts.Stdout, "Starting Claude Code login for %s (config dir %s)\n", a.ID(), configDir(a))
+	env := provider.Env(cli, envFor(a)...)
+	if err := provider.RunInteractive(ctx, opts, configDir(a), env, cli, "auth", "login"); err != nil {
+		return fmt.Errorf("claude auth login: %w", err)
+	}
+	if _, err := readCredentials(a); err != nil {
+		return fmt.Errorf("login finished but %w", err)
+	}
+	return nil
+}
+
+func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Check {
+	var checks []provider.Check
+	cli, err := provider.FindCLI(a, p.ID(), "claude")
+	if err != nil {
+		checks = append(checks, provider.Check{Name: "cli", Detail: err.Error()})
+	} else {
+		res, rerr := provider.Run(ctx, 30*time.Second, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "--version")
+		ok := rerr == nil && res.ExitCode == 0
+		detail := cli
+		if res != nil {
+			detail += " " + provider.Clean(res.Stdout)
+		}
+		checks = append(checks, provider.Check{Name: "cli", OK: ok, Detail: detail})
+	}
+	c, err := readCredentials(a)
+	if err != nil {
+		checks = append(checks, provider.Check{Name: "login", Detail: err.Error()})
+		return checks
+	}
+	detail := fmt.Sprintf("%s (%s)", configDir(a), c.OAuth.SubscriptionType)
+	checks = append(checks, provider.Check{Name: "login", OK: true, Detail: detail})
+	u, err := p.Probe(ctx, a)
+	switch {
+	case errors.Is(err, provider.ErrAuthExpired):
+		checks = append(checks, provider.Check{Name: "usage", OK: true, Detail: "access token expired; the next ping refreshes it"})
+	case err != nil:
+		checks = append(checks, provider.Check{Name: "usage", Detail: err.Error()})
+	default:
+		checks = append(checks, provider.Check{Name: "usage", OK: true,
+			Detail: fmt.Sprintf("five_hour %.1f%% used, resets %s", u.Session.UsedPercent, fmtTime(u.Session.ResetsAt))})
+	}
+	return checks
+}
+
+func fmtTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format("2006-01-02 15:04 UTC")
+}

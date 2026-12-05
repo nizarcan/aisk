@@ -1,0 +1,488 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"text/tabwriter"
+	"time"
+
+	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/engine"
+	"github.com/nizarcan/aisk/internal/metrics"
+	"github.com/nizarcan/aisk/internal/paths"
+	"github.com/nizarcan/aisk/internal/provider"
+	"github.com/nizarcan/aisk/internal/state"
+	"github.com/nizarcan/aisk/internal/window"
+)
+
+func configPathHint() string { return paths.ConfigFile() }
+
+func (a *app) login(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
+	prov := fs.String("p", "", "provider")
+	fs.StringVar(prov, "provider", "", "provider")
+	name := fs.String("n", "", "account name")
+	fs.StringVar(name, "name", "", "account name")
+	adopt := fs.Bool("adopt", false, "use the CLI's existing login instead of a separate one")
+	configDir := fs.String("config-dir", "", "adopted CLI configuration directory")
+	model := fs.String("model", "", "ping model")
+	cli := fs.String("cli", "", "provider CLI path")
+	tokenFile := fs.String("usage-token-file", "", "read the usage token from this file")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 1 && *prov == "" && *name == "" {
+		if p, n, perr := account.ParseID(pos[0]); perr == nil {
+			*prov, *name = p, n
+		}
+	} else if len(pos) > 0 {
+		return usagef("login: unexpected arguments %v", pos)
+	}
+	if *prov == "" || *name == "" {
+		return usagef("login needs -p <provider> and -n <name>")
+	}
+	p, err := provider.Get(*prov)
+	if err != nil {
+		return err
+	}
+	if !account.ValidName(*name) {
+		return fmt.Errorf("invalid name %q: use lowercase letters, digits, '-' and '_' (max 32)", *name)
+	}
+	if *configDir != "" {
+		*adopt = true
+	}
+
+	acct, err := account.Get(*prov + ":" + *name)
+	isNew := errors.Is(err, account.ErrNotFound)
+	switch {
+	case isNew:
+		acct = &account.Account{Provider: *prov, Name: *name, Adopted: *adopt, ConfigDir: *configDir, CreatedAt: time.Now().UTC()}
+	case err != nil:
+		return err
+	default:
+		if acct.Adopted != *adopt && (*adopt || *configDir != "") {
+			return fmt.Errorf("%s already exists as a %s account; remove it first to switch", acct.ID(), mode(acct))
+		}
+		fmt.Fprintf(a.stdout, "Re-running login for existing account %s\n", acct.ID())
+	}
+	if *model != "" {
+		acct.Model = *model
+	}
+	if *cli != "" {
+		acct.CLI = paths.Expand(*cli)
+	}
+	if err := acct.Save(); err != nil {
+		return err
+	}
+
+	opts := provider.LoginOptions{Stdin: a.stdin, Stdout: a.stdout, Stderr: a.stderr}
+	if *tokenFile != "" {
+		raw, err := os.ReadFile(paths.Expand(*tokenFile))
+		if err != nil {
+			return err
+		}
+		opts.UsageToken = strings.TrimSpace(string(raw))
+	}
+	if err := p.Login(ctx, acct, opts); err != nil {
+		if isNew {
+			account.Remove(acct, true)
+		}
+		return err
+	}
+	fmt.Fprintf(a.stdout, "\nAccount %s ready (%s, model %s).\n", acct.ID(), mode(acct), provider.Model(p, acct))
+	for _, c := range p.Doctor(ctx, acct) {
+		printCheck(a, c)
+	}
+	return nil
+}
+
+func mode(a *account.Account) string {
+	if !a.Adopted {
+		return "managed"
+	}
+	if a.ConfigDir != "" {
+		return "adopted " + a.ConfigDir
+	}
+	return "adopted"
+}
+
+func printCheck(a *app, c provider.Check) {
+	mark := "ok  "
+	if !c.OK {
+		mark = "FAIL"
+	}
+	fmt.Fprintf(a.stdout, "  [%s] %-12s %s\n", mark, c.Name, c.Detail)
+}
+
+func (a *app) accounts(args []string) error {
+	if len(args) > 0 {
+		return usagef("accounts takes no arguments")
+	}
+	accts, err := account.List()
+	if err != nil {
+		return err
+	}
+	if len(accts) == 0 {
+		fmt.Fprintln(a.stdout, "No accounts. Add one with: aisk login -p <provider> -n <name>")
+		return nil
+	}
+	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ACCOUNT\tMODE\tMODEL\tSTATE\tNEXT CHECK")
+	for _, acct := range accts {
+		p, err := provider.Get(acct.Provider)
+		model := acct.Model
+		if err == nil {
+			model = provider.Model(p, acct)
+		}
+		st, _ := state.Load(acct)
+		reason, next := "-", "-"
+		if st != nil && st.Reason != "" {
+			reason = st.Reason
+		}
+		if state.Paused(acct) {
+			reason = "paused"
+		}
+		if st != nil && !st.NextCheck.IsZero() {
+			next = fmtWhen(st.NextCheck)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", acct.ID(), mode(acct), model, reason, next)
+	}
+	return tw.Flush()
+}
+
+func resolve(ids []string) ([]*account.Account, error) {
+	if len(ids) == 0 {
+		return account.List()
+	}
+	var out []*account.Account
+	for _, id := range ids {
+		acct, err := account.Get(id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, acct)
+	}
+	return out, nil
+}
+
+func fmtTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+func fmtWhen(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	d := time.Until(t)
+	rel := "in " + human(d)
+	if d < 0 {
+		rel = human(-d) + " ago"
+	}
+	return fmt.Sprintf("%s (%s)", t.UTC().Format("2006-01-02 15:04 UTC"), rel)
+}
+
+func human(d time.Duration) string {
+	d = d.Round(time.Second)
+	switch {
+	case d >= time.Hour:
+		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+	case d >= time.Minute:
+		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	default:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+}
+
+type probeResult struct {
+	usage *window.Usage
+	err   error
+}
+
+func (a *app) status(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	noProbe := fs.Bool("no-probe", false, "show stored state only, without querying usage endpoints")
+	ids, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	accts, err := resolve(ids)
+	if err != nil {
+		return err
+	}
+	if len(accts) == 0 {
+		fmt.Fprintln(a.stdout, "No accounts. Add one with: aisk login -p <provider> -n <name>")
+		return nil
+	}
+	results := make([]probeResult, len(accts))
+	if !*noProbe {
+		var wg sync.WaitGroup
+		for i, acct := range accts {
+			p, err := provider.Get(acct.Provider)
+			if err != nil {
+				results[i].err = err
+				continue
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				results[i].usage, results[i].err = p.Probe(pctx, acct)
+			}()
+		}
+		wg.Wait()
+	}
+	for i, acct := range accts {
+		if i > 0 {
+			fmt.Fprintln(a.stdout)
+		}
+		a.printStatus(acct, results[i], *noProbe)
+	}
+	return nil
+}
+
+func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
+	p, perr := provider.Get(acct.Provider)
+	model := acct.Model
+	name := acct.Provider
+	if perr == nil {
+		model, name = provider.Model(p, acct), p.DisplayName()
+	}
+	st, _ := state.Load(acct)
+	if st == nil {
+		st = &state.State{}
+	}
+	fmt.Fprintf(a.stdout, "%s  (%s, %s, model %s)\n", acct.ID(), name, mode(acct), model)
+	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
+	switch {
+	case noProbe:
+	case errors.Is(pr.err, provider.ErrAuthExpired):
+		fmt.Fprintf(tw, "  usage\taccess token expired; the next ping refreshes it\n")
+	case pr.err != nil:
+		fmt.Fprintf(tw, "  usage\tFAILED: %v\n", pr.err)
+	default:
+		for _, w := range append([]window.Window{pr.usage.Session}, pr.usage.Others...) {
+			used := "-"
+			if w.HasUsed {
+				used = fmt.Sprintf("%.1f%% used", w.UsedPercent)
+			}
+			extra := ""
+			if w.Name == pr.usage.Session.Name {
+				extra = "  <- session window"
+			}
+			if w.Limited {
+				extra += "  LIMITED"
+			}
+			fmt.Fprintf(tw, "  %s\t%s\tresets %s%s\n", w.Name, used, fmtWhen(w.ResetsAt), extra)
+		}
+		if perr == nil {
+			d := window.Decide(pr.usage.Session, time.Now(), p.Params())
+			fmt.Fprintf(tw, "  now\t%s\n", d)
+		}
+	}
+	reason := st.Reason
+	if state.Paused(acct) {
+		reason = "paused (aisk resume " + acct.ID() + ")"
+	}
+	if reason == "" {
+		reason = "-"
+	}
+	confirmed := "unconfirmed"
+	if st.WindowConfirmed {
+		confirmed = "confirmed"
+	}
+	fmt.Fprintf(tw, "  state\t%s; window %s, ends %s\n", reason, confirmed, fmtTime(st.WindowResetsAt))
+	if st.Pending != nil {
+		fmt.Fprintf(tw, "  confirming\tre-check %s\n", fmtWhen(st.Pending.CheckAt))
+	}
+	fmt.Fprintf(tw, "  next check\t%s\n", fmtWhen(st.NextCheck))
+	if st.PingKnown {
+		outcome := "ok"
+		if !st.PingOK {
+			outcome = "FAILED"
+		}
+		detail := st.PingDetail
+		if st.PingCostUSD != nil {
+			detail += fmt.Sprintf(" ($%.6f api-equivalent)", *st.PingCostUSD)
+		}
+		fmt.Fprintf(tw, "  last ping\t%s %s: %s\n", fmtTime(st.LastPing), outcome, detail)
+	} else {
+		fmt.Fprintf(tw, "  last ping\tnever\n")
+	}
+	if st.ProbeKnown && !st.ProbeOK {
+		fmt.Fprintf(tw, "  last error\t%s (%d failures)\n", st.ProbeError, st.ProbeFailures)
+	}
+	tw.Flush()
+}
+
+func (a *app) ping(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("ping", flag.ContinueOnError)
+	force := fs.Bool("force", false, "ping even while a window is running")
+	ids, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(ids) != 1 {
+		return usagef("ping needs exactly one account")
+	}
+	acct, err := account.Get(ids[0])
+	if err != nil {
+		return err
+	}
+	p, err := provider.Get(acct.Provider)
+	if err != nil {
+		return err
+	}
+	eng := engine.New(engine.Options{MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow, Logger: newLogger(a.cfg, a.stderr, true)})
+	_, st, err := eng.Step(ctx, acct, p, *force)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(a.stdout)
+	a.printStatus(acct, probeResult{}, true)
+	if st.PingKnown && !st.PingOK && st.LastPing.After(time.Now().Add(-5*time.Minute)) {
+		return errors.New("ping failed")
+	}
+	return nil
+}
+
+func (a *app) pause(args []string, on bool) error {
+	if len(args) != 1 {
+		return usagef("pause/resume need exactly one account")
+	}
+	acct, err := account.Get(args[0])
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(acct.StateDir(), 0o700); err != nil {
+		return err
+	}
+	if on {
+		if err := os.WriteFile(state.PausedFile(acct), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.stdout, "%s paused\n", acct.ID())
+		return nil
+	}
+	if err := os.Remove(state.PausedFile(acct)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	fmt.Fprintf(a.stdout, "%s resumed\n", acct.ID())
+	return nil
+}
+
+func (a *app) remove(args []string) error {
+	fs := flag.NewFlagSet("remove", flag.ContinueOnError)
+	purge := fs.Bool("purge", false, "also delete the managed login, secrets and state")
+	ids, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(ids) != 1 {
+		return usagef("remove needs exactly one account")
+	}
+	acct, err := account.Get(ids[0])
+	if err != nil {
+		return err
+	}
+	if err := account.Remove(acct, *purge); err != nil {
+		return err
+	}
+	if *purge {
+		fmt.Fprintf(a.stdout, "%s removed; its managed login, secrets and state were deleted\n", acct.ID())
+	} else {
+		fmt.Fprintf(a.stdout, "%s removed (login and state kept in %s; use --purge to delete)\n", acct.ID(), acct.Dir())
+	}
+	return nil
+}
+
+func (a *app) doctor(ctx context.Context, args []string) error {
+	accts, err := resolve(args)
+	if err != nil {
+		return err
+	}
+	failed := false
+	for i, acct := range accts {
+		if i > 0 {
+			fmt.Fprintln(a.stdout)
+		}
+		fmt.Fprintf(a.stdout, "%s (%s)\n", acct.ID(), mode(acct))
+		p, err := provider.Get(acct.Provider)
+		if err != nil {
+			printCheck(a, provider.Check{Name: "provider", Detail: err.Error()})
+			failed = true
+			continue
+		}
+		for _, c := range p.Doctor(ctx, acct) {
+			printCheck(a, c)
+			failed = failed || !c.OK
+		}
+	}
+	if failed {
+		return errors.New("some checks failed")
+	}
+	return nil
+}
+
+func (a *app) daemon(ctx context.Context, args []string) error {
+	if len(args) > 0 {
+		return usagef("run takes no arguments besides --config")
+	}
+	log := newLogger(a.cfg, a.stderr, false)
+	lock, err := engine.DaemonLock(paths.StateDir())
+	if err != nil {
+		return fmt.Errorf("another aisk daemon is running for %s: %w", paths.StateDir(), err)
+	}
+	defer lock.Unlock()
+
+	var eng *engine.Engine
+	render := func() string { return metrics.Render(eng, version) }
+	var writeMu sync.Mutex
+	writeTextfile := func() {
+		path := a.cfg.Metrics.Textfile
+		if path == "" {
+			return
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if err := metrics.WriteTextfile(path, render()); err != nil {
+			log.Error("metrics textfile write failed", "path", path, "err", err)
+		}
+	}
+	eng = engine.New(engine.Options{MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow, Logger: log, OnUpdate: writeTextfile})
+	log.Info("aisk starting", "version", version, "data", paths.DataDir(), "state", paths.StateDir(),
+		"metrics_listen", a.cfg.Metrics.Listen, "metrics_textfile", a.cfg.Metrics.Textfile)
+
+	if addr := a.cfg.Metrics.Listen; addr != "" {
+		go func() {
+			if err := metrics.Serve(ctx, addr, render); err != nil {
+				log.Error("metrics server failed", "addr", addr, "err", err)
+			}
+		}()
+	}
+	go func() {
+		t := time.NewTicker(a.cfg.Metrics.Interval.Duration)
+		defer t.Stop()
+		for {
+			eng.Beat()
+			writeTextfile()
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	err = eng.Run(ctx)
+	log.Info("aisk stopped")
+	return err
+}

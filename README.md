@@ -1,0 +1,164 @@
+# aisk — AI subscription keepalive
+
+AI coding subscriptions meter usage in rolling **5-hour session windows**. A
+window starts with your first request after the previous one ended, so an idle
+gap delays the next window until you come back. aisk starts the next window
+the moment the previous one ends, by sending a one-word prompt through the
+provider's own CLI, and otherwise stays asleep.
+
+| Provider | ID | Usage source | Ping | Default model |
+|---|---|---|---|---|
+| Claude (Pro/Max) | `claude` | OAuth usage endpoint (the data behind `/usage`) | `claude -p`, no tools, MCP or session persistence | `haiku` |
+| OpenCode Go | `opencode-go` | Go usage endpoint, read-only Console token | `opencode run` in an archived throwaway session, deleted afterwards | `opencode-go/deepseek-v4.1-flash` |
+| Codex (ChatGPT) | `codex` | planned | | |
+
+A typical idle account costs three requests per window: a usage check at the
+boundary, the ping, and a confirmation.
+
+## Install
+
+```bash
+make install                       # builds into ~/.local/bin/aisk
+# or download a release tarball (linux/amd64, linux/arm64, darwin/arm64)
+```
+
+## Accounts
+
+An account is `provider:name`, for example `claude:work`. aisk never copies or
+writes provider credentials. Each account either:
+
+- has a **managed** login of its own, in a directory aisk owns, made with the
+  provider's normal login flow; or
+- **adopts** a login the provider CLI already maintains, such as your everyday
+  `~/.claude`.
+
+```bash
+aisk login -p claude -n work                 # fresh, separate Claude Code login
+aisk login -p claude -n personal --adopt     # reuse ~/.claude
+aisk login -p opencode-go -n personal --adopt   # reuse your OpenCode login; asks for the usage token
+aisk login -p opencode-go -n alt             # separate OpenCode login + usage token
+aisk accounts
+aisk remove claude:work [--purge]
+```
+
+How managed logins are isolated:
+
+| Provider | Isolation |
+|---|---|
+| `claude` | `CLAUDE_CONFIG_DIR=<account>/home` |
+| `opencode-go` | `XDG_{DATA,CONFIG,STATE,CACHE}_HOME` under `<account>/home`, plus `opencode --standalone` (private server, not the shared background service) |
+
+OpenCode Go additionally needs a **read-only OpenCode Console token** for the
+usage endpoint. `aisk login` prompts for it (hidden input), or takes
+`--usage-token-file`. It is stored with mode 0600 in the account's `secrets/`.
+
+Options: `--model` overrides the ping model, `--cli` the CLI binary,
+`--config-dir` adopts a non-default CLI directory.
+
+## Running
+
+```bash
+aisk status                 # live usage per account, state, next check, last ping
+aisk ping claude:work       # one check/act cycle now
+aisk ping claude:work --force   # ping even while a window is running
+aisk pause claude:work      # stop pinging (aisk resume to undo)
+aisk doctor                 # CLI, login and usage endpoint checks, no ping
+aisk run                    # the daemon
+```
+
+As a systemd user service:
+
+```bash
+install -Dm644 packaging/systemd/aisk.service ~/.config/systemd/user/aisk.service
+systemctl --user daemon-reload && systemctl --user enable --now aisk
+loginctl enable-linger "$USER"
+journalctl --user -u aisk -f
+```
+
+The daemon rescans accounts every minute, so `aisk login` and `aisk remove`
+take effect without a restart. Pause, resume and manual pings are picked up
+within 30 seconds. Only one daemon can run per state directory.
+
+## How it decides
+
+For each account, aisk reads the provider's usage report and turns the session
+window into one of these states:
+
+| State | Meaning | Action |
+|---|---|---|
+| none | no window on record | ping |
+| lapsed | the window ended (plus 60 s grace) | ping |
+| projected | no usage, and the end is a full window away; the endpoint is projecting a window that is not running | ping |
+| active / limited | a window is running | sleep until it ends |
+
+After a ping, aisk reads the window back. A window with recorded usage is
+anchored. A window still at 0% might be a projection, so aisk re-checks once
+the two can be told apart: 15 minutes later for OpenCode Go, and just past the
+next full hour for Claude (Claude rounds window ends to the hour). If the end
+time stayed put, the window is **confirmed**. If it moved, the ping did not
+anchor a window, and aisk tries again.
+
+Guardrails:
+
+- at most `max_pings_per_window` (default 3) unconfirmed pings per 5 hours;
+- no ping while the provider reports the limit as reached;
+- exponential backoff on failures (usage checks 2 min → 30 min, pings 5 min → 60 min);
+- an expired Claude access token is routine: aisk trusts the last known window
+  until it ends, then pings, which makes Claude Code refresh the token.
+
+## Configuration
+
+Optional, at `~/.config/aisk/config.toml`; see
+[`packaging/config.example.toml`](packaging/config.example.toml). `AISK_HOME`
+roots config, data and state under one directory instead of the XDG locations.
+
+Layout:
+
+```
+~/.local/share/aisk/accounts/<provider>/<name>/account.json   metadata
+~/.local/share/aisk/accounts/<provider>/<name>/home/          managed CLI login
+~/.local/share/aisk/accounts/<provider>/<name>/secrets/       usage tokens (0600)
+~/.local/state/aisk/<provider>/<name>/                        state.json, paused, ping workdir
+```
+
+## Metrics
+
+Served on `[metrics] listen` and/or written to `[metrics] textfile` (for the
+node_exporter textfile collector). Every per-account series has `provider` and
+`account` labels.
+
+| Metric | Meaning |
+|---|---|
+| `aisk_heartbeat_timestamp_seconds` | daemon loop liveness |
+| `aisk_account_info{model,adopted}` | registered account |
+| `aisk_paused` | 1 while paused |
+| `aisk_probe_success`, `aisk_last_probe_success_timestamp_seconds` | usage check health |
+| `aisk_ping_success`, `aisk_last_ping_timestamp_seconds`, `aisk_last_successful_ping_timestamp_seconds` | ping health |
+| `aisk_window_resets_timestamp_seconds`, `aisk_window_used_percent` | current session window |
+| `aisk_window_confirmed` | 1 when the window is confirmed as anchored |
+| `aisk_pings_in_budget`, `aisk_ping_budget_exhausted` | guardrail state |
+| `aisk_next_check_timestamp_seconds` | next scheduled check |
+| `aisk_build_info{version}` | build |
+
+Suggested alerts: heartbeat older than 30 min; `aisk_probe_success == 0` for
+30 min; `aisk_ping_success == 0` for 15 min; window end more than 30 min in
+the past; `aisk_ping_budget_exhausted == 1`. Exclude paused accounts with
+`unless on(provider, account) aisk_paused == 1`.
+
+## Caveats
+
+- The usage endpoints are undocumented and may change; `aisk doctor` and the
+  `aisk_probe_success` metric are how you find out.
+- Pings go through each provider's official CLI on purpose. aisk does not call
+  model APIs with subscription tokens itself.
+- Check your provider's terms for automated use and for multiple accounts.
+
+## Development
+
+```bash
+make lint test build
+make dist            # release tarballs + SHA256SUMS
+```
+
+Providers implement `internal/provider.Provider` (probe, ping, login, doctor,
+window parameters) and register themselves from `init()`.

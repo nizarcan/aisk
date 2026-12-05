@@ -1,0 +1,23 @@
+# aisk as a systemd user service.
+#
+#   install -Dm644 aisk.service ~/.config/systemd/user/aisk.service
+#   systemctl --user daemon-reload && systemctl --user enable --now aisk
+#   loginctl enable-linger "$USER"   # keep running while logged out
+#
+# Logs: journalctl --user -u aisk -f
+[Unit]
+Description=aisk - AI subscription usage-window keepalive
+Documentation=https://github.com/nizarcan/aisk
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/aisk run
+Restart=on-failure
+RestartSec=30
+# Services start with a minimal PATH; include the usual CLI install locations.
+Environment=PATH=%h/.local/bin:%h/.opencode/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

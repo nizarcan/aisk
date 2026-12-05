@@ -1,0 +1,351 @@
+// Package engine runs the keepalive policy for accounts: probe the usage
+// window, ping only once it has lapsed (or was never anchored), confirm the
+// new window really started, and sleep to the next boundary.
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/provider"
+	"github.com/nizarcan/aisk/internal/state"
+	"github.com/nizarcan/aisk/internal/window"
+)
+
+const (
+	minSleep      = 5 * time.Second
+	maxSleep      = 6 * time.Hour
+	pausedRetry   = 15 * time.Minute
+	budgetRetry   = 30 * time.Minute
+	noWindowRetry = 5 * time.Minute
+)
+
+// Options configure an Engine.
+type Options struct {
+	// MaxPingsPerWindow caps unconfirmed pings per window length.
+	MaxPingsPerWindow int
+	// Now is the clock (tests inject a fake one).
+	Now    func() time.Time
+	Logger *slog.Logger
+	// OnUpdate is called after an account snapshot changes (exporters).
+	OnUpdate func()
+}
+
+// Snapshot is the latest known state of one account, for metrics.
+type Snapshot struct {
+	Account *account.Account
+	Model   string
+	State   state.State
+	Paused  bool
+}
+
+// Engine applies the policy and keeps snapshots for exporters.
+type Engine struct {
+	opts      Options
+	mu        sync.Mutex
+	snaps     map[string]Snapshot
+	heartbeat time.Time
+}
+
+// New builds an engine with defaults filled in.
+func New(opts Options) *Engine {
+	if opts.MaxPingsPerWindow <= 0 {
+		opts.MaxPingsPerWindow = 3
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	return &Engine{opts: opts, snaps: map[string]Snapshot{}}
+}
+
+func (e *Engine) now() time.Time { return e.opts.Now() }
+
+// Beat records daemon liveness.
+func (e *Engine) Beat() {
+	e.mu.Lock()
+	e.heartbeat = e.now()
+	e.mu.Unlock()
+}
+
+// Snapshots returns the current account snapshots and the last heartbeat.
+func (e *Engine) Snapshots() ([]Snapshot, time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]Snapshot, 0, len(e.snaps))
+	for _, s := range e.snaps {
+		out = append(out, s)
+	}
+	return out, e.heartbeat
+}
+
+// Record stores a snapshot (also used to seed state before the first step).
+func (e *Engine) Record(a *account.Account, p provider.Provider, st *state.State) {
+	e.mu.Lock()
+	e.snaps[a.ID()] = Snapshot{Account: a, Model: provider.Model(p, a), State: *st, Paused: state.Paused(a)}
+	e.mu.Unlock()
+	if e.opts.OnUpdate != nil {
+		e.opts.OnUpdate()
+	}
+}
+
+// Forget drops a removed account's snapshot.
+func (e *Engine) Forget(id string) {
+	e.mu.Lock()
+	delete(e.snaps, id)
+	e.mu.Unlock()
+}
+
+func backoff(base, limit time.Duration, failures int) time.Duration {
+	d := base
+	for i := 1; i < failures && d < limit; i++ {
+		d *= 2
+	}
+	return min(d, limit)
+}
+
+func clamp(d time.Duration) time.Duration { return min(max(d, minSleep), maxSleep) }
+
+func ptr(f float64) *float64 { return &f }
+
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
+}
+
+// Step runs one probe/act cycle under the account lock and returns how long
+// to wait before the next one. force pings regardless of the window (manual
+// `aisk ping --force`).
+func (e *Engine) Step(ctx context.Context, a *account.Account, p provider.Provider, force bool) (time.Duration, *state.State, error) {
+	lock, err := state.LockAccount(a)
+	if err != nil {
+		return time.Minute, nil, err
+	}
+	defer lock.Unlock()
+	st, err := state.Load(a)
+	if err != nil {
+		return time.Minute, nil, err
+	}
+	d := e.step(ctx, a, p, st, force)
+	d = clamp(d)
+	st.NextCheck = e.now().Add(d)
+	if err := state.Save(a, st); err != nil {
+		e.opts.Logger.Error("state write failed", "account", a.ID(), "err", err)
+	}
+	e.Record(a, p, st)
+	return d, st, nil
+}
+
+func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provider, st *state.State, force bool) time.Duration {
+	log := e.opts.Logger.With("account", a.ID())
+	params := p.Params()
+	now := e.now()
+	st.LastCheck = now
+
+	if state.Paused(a) && !force {
+		st.Reason = "paused"
+		return pausedRetry
+	}
+
+	u, perr := p.Probe(ctx, a)
+	now = e.now()
+	var dec window.Decision
+
+	switch {
+	case perr == nil:
+		if st.ProbeKnown && !st.ProbeOK {
+			log.Info("usage check recovered")
+		}
+		st.ProbeKnown, st.ProbeOK, st.ProbeError = true, true, ""
+		st.LastProbeOK, st.ProbeFailures, st.AuthNeedRefresh = now, 0, false
+		if u.Session.HasUsed {
+			st.WindowUsedPercent = ptr(u.Session.UsedPercent)
+		}
+		dec = e.judge(st, u.Session, now, params, log)
+
+	case errors.Is(perr, provider.ErrAuthExpired):
+		// Routine: the CLI refreshes the token when it runs. Trust the last
+		// known window until its end, then ping (which refreshes the token).
+		st.ProbeKnown, st.ProbeOK, st.AuthNeedRefresh = true, true, true
+		st.ProbeError = "access token expired; the next ping refreshes it"
+		if !st.WindowResetsAt.IsZero() && now.Before(st.WindowResetsAt.Add(params.Grace)) {
+			dec = window.Decision{Reason: window.ReasonActive, ResetsAt: st.WindowResetsAt, NextAt: st.WindowResetsAt.Add(params.Grace)}
+		} else {
+			dec = window.Decision{Due: true, Reason: "token-expired", NextAt: now}
+		}
+
+	default:
+		msg := perr.Error()
+		if !st.ProbeKnown || st.ProbeOK || st.ProbeError != msg {
+			log.Warn("usage check failed", "err", msg)
+		}
+		st.ProbeKnown, st.ProbeOK, st.ProbeError = true, false, msg
+		st.ProbeFailures++
+		if !force {
+			st.Reason = "usage check failing"
+			return backoff(2*time.Minute, 30*time.Minute, st.ProbeFailures)
+		}
+		dec = window.Decision{Due: true, Reason: "forced", NextAt: now}
+	}
+
+	st.Reason = string(dec.Reason)
+	if !dec.Due && !force {
+		wait := dec.NextAt
+		if st.Pending != nil {
+			wait = earliest(wait, st.Pending.CheckAt)
+		}
+		return wait.Sub(now)
+	}
+	if force && !dec.Due {
+		log.Info("manual ping while a window is running", "resets_at", dec.ResetsAt)
+	}
+
+	// Ping budget: never more than MaxPingsPerWindow unconfirmed pings per
+	// window length, whatever the provider reports.
+	if st.BudgetStart.IsZero() || now.Sub(st.BudgetStart) >= params.Length {
+		st.BudgetStart, st.PingsInBudget = now, 0
+	}
+	if st.PingsInBudget >= e.opts.MaxPingsPerWindow && !force {
+		if st.Reason != "ping budget exhausted" {
+			log.Error("ping budget exhausted; not pinging until it resets", "pings", st.PingsInBudget, "resets_at", st.BudgetStart.Add(params.Length))
+		}
+		st.Reason = "ping budget exhausted"
+		return min(budgetRetry, st.BudgetStart.Add(params.Length).Sub(now))
+	}
+
+	return e.ping(ctx, a, p, st, dec, log)
+}
+
+// judge decides on a probed session window, folding in what the state
+// already knows: a window we confirmed is trusted even while it still looks
+// unused, and a pending ping is given time to be confirmed.
+func (e *Engine) judge(st *state.State, w window.Window, now time.Time, params window.Params, log *slog.Logger) window.Decision {
+	dec := window.Decide(w, now, params)
+	if dec.Due && dec.Reason != window.ReasonProjected {
+		return dec // none or lapsed: nothing to trust
+	}
+	known := !st.WindowResetsAt.IsZero() && window.SameEnd(st.WindowResetsAt, w.ResetsAt)
+	active := window.Decision{Reason: window.ReasonActive, ResetsAt: w.ResetsAt, NextAt: w.ResetsAt.Add(params.Grace)}
+	if w.Limited {
+		active.Reason = window.ReasonLimited
+	}
+
+	if p := st.Pending; p != nil {
+		switch {
+		case !w.Unused() && w.ResetsAt.After(p.PingAt):
+			e.confirm(st, w.ResetsAt, now, "usage recorded", log)
+			return active
+		case now.Before(p.CheckAt) && window.SameEnd(p.ResetsAt, w.ResetsAt):
+			active.Reason = "confirming"
+			return active
+		case !now.Before(p.CheckAt) && window.SameEnd(p.ResetsAt, w.ResetsAt):
+			e.confirm(st, w.ResetsAt, now, "window end unchanged", log)
+			return active
+		default:
+			log.Warn("ping did not anchor a window; the reported end moved",
+				"pinged_resets_at", p.ResetsAt, "now_resets_at", w.ResetsAt)
+			st.Pending, st.WindowConfirmed = nil, false
+			return window.Decision{Due: true, Reason: "unconfirmed", NextAt: now, ResetsAt: w.ResetsAt}
+		}
+	}
+
+	if dec.Reason == window.ReasonProjected {
+		if st.WindowConfirmed && known {
+			return active
+		}
+		return dec
+	}
+	// A running window we have not seen before (started by real use, or the
+	// first check after start-up) is trusted as anchored.
+	if !known {
+		st.WindowResetsAt = w.ResetsAt
+		st.WindowConfirmed, st.LastConfirmed = true, now
+	}
+	return dec
+}
+
+func (e *Engine) confirm(st *state.State, resets, now time.Time, why string, log *slog.Logger) {
+	log.Info("window confirmed", "resets_at", resets, "why", why)
+	st.WindowResetsAt = resets
+	st.WindowConfirmed, st.LastConfirmed = true, now
+	st.Pending = nil
+	st.PingsInBudget, st.BudgetStart = 0, time.Time{}
+}
+
+func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provider, st *state.State, dec window.Decision, log *slog.Logger) time.Duration {
+	params := p.Params()
+	pingAt := e.now()
+	log.Info("pinging", "reason", dec.Reason, "model", provider.Model(p, a))
+	res, err := p.Ping(ctx, a)
+	st.LastPing, st.PingKnown = pingAt, true
+	st.PingsInBudget++
+	if err != nil {
+		st.PingOK, st.PingDetail, st.PingCostUSD = false, err.Error(), nil
+		st.PingFailures++
+		st.Reason = "ping failing"
+		log.Error("ping failed", "err", err, "failures", st.PingFailures)
+		return backoff(5*time.Minute, time.Hour, st.PingFailures)
+	}
+	st.PingOK, st.PingDetail, st.PingCostUSD = true, res.Reply, res.CostUSD
+	st.LastPingOK, st.PingFailures = pingAt, 0
+	attrs := []any{"reply", res.Reply, "took", res.Duration.Round(time.Millisecond)}
+	if res.CostUSD != nil {
+		attrs = append(attrs, "cost_usd", *res.CostUSD)
+	}
+	log.Info("ping ok", attrs...)
+
+	// Read the new window back.
+	u, perr := p.Probe(ctx, a)
+	now := e.now()
+	if perr != nil {
+		st.ProbeKnown, st.ProbeOK, st.ProbeError = true, false, "after ping: "+perr.Error()
+		st.ProbeFailures++
+		log.Warn("usage check after ping failed", "err", perr)
+		return backoff(2*time.Minute, 30*time.Minute, st.ProbeFailures)
+	}
+	st.ProbeKnown, st.ProbeOK, st.ProbeError = true, true, ""
+	st.LastProbeOK, st.ProbeFailures, st.AuthNeedRefresh = now, 0, false
+	if u.Session.HasUsed {
+		st.WindowUsedPercent = ptr(u.Session.UsedPercent)
+	}
+	resets := u.Session.ResetsAt
+	if resets.IsZero() || !resets.After(pingAt) {
+		st.Reason = "no window after ping"
+		log.Warn("ping ok but the usage endpoint reports no running window")
+		return noWindowRetry
+	}
+	st.WindowResetsAt, st.WindowConfirmed = resets, false
+	alreadyRunning := !dec.Due && window.SameEnd(dec.ResetsAt, resets)
+	if !u.Session.Unused() || alreadyRunning {
+		// Recorded usage, or a forced ping into a window that was already
+		// running, means the window is anchored, not projected.
+		why := "usage recorded"
+		if alreadyRunning {
+			why = "window was already running"
+		}
+		e.confirm(st, resets, now, why, log)
+		st.Reason = string(window.ReasonActive)
+		return resets.Add(params.Grace).Sub(now)
+	}
+	st.Pending = &state.Pending{PingAt: pingAt, ResetsAt: resets, CheckAt: p.ConfirmAt(pingAt)}
+	st.Reason = "confirming"
+	log.Info("waiting to confirm the new window", "resets_at", resets, "check_at", st.Pending.CheckAt)
+	return earliest(resets.Add(params.Grace), st.Pending.CheckAt).Sub(now)
+}
+
+// Describe is a one-line summary of the state for logs and status.
+func Describe(st *state.State) string {
+	if st.WindowResetsAt.IsZero() {
+		return st.Reason
+	}
+	return fmt.Sprintf("%s, window ends %s", st.Reason, st.WindowResetsAt.UTC().Format(time.RFC3339))
+}
