@@ -130,6 +130,15 @@ func convert(name string, u *usageWindow) window.Window {
 	return w
 }
 
+// LoginInfo: OpenCode Go uses a static API key and a static Console usage
+// token; both last until revoked.
+func (adapter) LoginInfo(a *account.Account) (*provider.LoginInfo, error) {
+	if _, err := readToken(a); err != nil {
+		return nil, err
+	}
+	return &provider.LoginInfo{Plan: "go", Note: "static API key and usage token (no expiry)"}, nil
+}
+
 func (adapter) Probe(ctx context.Context, a *account.Account) (*window.Usage, error) {
 	tok, err := readToken(a)
 	if err != nil {

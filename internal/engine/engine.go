@@ -48,6 +48,8 @@ type Snapshot struct {
 	Model   string
 	State   state.State
 	Paused  bool
+	// Login is the login lifetime (nil when it cannot be read).
+	Login *provider.LoginInfo
 }
 
 // Engine applies the policy and keeps snapshots for exporters.
@@ -97,11 +99,28 @@ func (e *Engine) Snapshots() ([]Snapshot, time.Time) {
 
 // Record stores a snapshot (also used to seed state before the first step).
 func (e *Engine) Record(a *account.Account, p provider.Provider, st *state.State) {
+	login, _ := p.LoginInfo(a)
 	e.mu.Lock()
-	e.snaps[a.ID()] = Snapshot{Account: a, Model: provider.Model(p, a), State: *st, Paused: state.Paused(a)}
+	e.snaps[a.ID()] = Snapshot{Account: a, Model: provider.Model(p, a), State: *st, Paused: state.Paused(a), Login: login}
 	e.mu.Unlock()
 	if e.opts.OnUpdate != nil {
 		e.opts.OnUpdate()
+	}
+}
+
+// RefreshLogins re-reads every account's login lifetime and paused flag
+// (the CLIs rewrite their credentials when they renew tokens).
+func (e *Engine) RefreshLogins() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for id, s := range e.snaps {
+		p, err := provider.Get(s.Account.Provider)
+		if err != nil {
+			continue
+		}
+		s.Login, _ = p.LoginInfo(s.Account)
+		s.Paused = state.Paused(s.Account)
+		e.snaps[id] = s
 	}
 }
 

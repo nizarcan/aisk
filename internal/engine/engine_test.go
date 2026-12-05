@@ -40,6 +40,9 @@ func (f *fake) Login(context.Context, *account.Account, provider.LoginOptions) e
 	return nil
 }
 func (f *fake) Doctor(context.Context, *account.Account) []provider.Check { return nil }
+func (f *fake) LoginInfo(*account.Account) (*provider.LoginInfo, error) {
+	return &provider.LoginInfo{}, nil
+}
 
 func (f *fake) Probe(context.Context, *account.Account) (*window.Usage, error) {
 	f.probes++

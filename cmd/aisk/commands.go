@@ -212,6 +212,8 @@ func fmtWhen(t time.Time) string {
 func human(d time.Duration) string {
 	d = d.Round(time.Second)
 	switch {
+	case d >= 48*time.Hour:
+		return fmt.Sprintf("%dd%02dh", int(d.Hours())/24, int(d.Hours())%24)
 	case d >= time.Hour:
 		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
 	case d >= time.Minute:
@@ -325,6 +327,9 @@ func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
 		fmt.Fprintf(tw, "  confirming\tre-check %s\n", fmtWhen(st.Pending.CheckAt))
 	}
 	fmt.Fprintf(tw, "  next check\t%s\n", fmtWhen(st.NextCheck))
+	if perr == nil {
+		fmt.Fprintf(tw, "  login\t%s\n", describeLogin(p, acct))
+	}
 	if st.PingKnown {
 		outcome := "ok"
 		if !st.PingOK {
@@ -342,6 +347,45 @@ func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
 		fmt.Fprintf(tw, "  last error\t%s (%d failures)\n", st.ProbeError, st.ProbeFailures)
 	}
 	tw.Flush()
+}
+
+// loginWarnBefore is how early status and doctor flag an expiring login.
+const loginWarnBefore = 3 * 24 * time.Hour
+
+func describeLogin(p provider.Provider, acct *account.Account) string {
+	info, err := p.LoginInfo(acct)
+	if err != nil {
+		return "unreadable: " + err.Error()
+	}
+	parts := []string{}
+	if info.Plan != "" {
+		parts = append(parts, "plan "+info.Plan)
+	}
+	if !info.LoginExpiresAt.IsZero() {
+		parts = append(parts, "expires "+fmtWhen(info.LoginExpiresAt))
+	} else if info.Note != "" {
+		parts = append(parts, info.Note)
+	}
+	if !info.SubscriptionUntil.IsZero() {
+		parts = append(parts, "subscription paid through "+info.SubscriptionUntil.UTC().Format("2006-01-02"))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func loginCheck(p provider.Provider, acct *account.Account) provider.Check {
+	info, err := p.LoginInfo(acct)
+	if err != nil {
+		return provider.Check{Name: "login expiry", Detail: err.Error()}
+	}
+	if info.LoginExpiresAt.IsZero() {
+		return provider.Check{Name: "login expiry", OK: true, Detail: info.Note}
+	}
+	left := time.Until(info.LoginExpiresAt)
+	detail := "expires " + fmtWhen(info.LoginExpiresAt)
+	if left < loginWarnBefore {
+		detail += "; log in again soon"
+	}
+	return provider.Check{Name: "login expiry", OK: left >= loginWarnBefore, Detail: detail}
 }
 
 func (a *app) ping(ctx context.Context, args []string) error {
@@ -442,7 +486,7 @@ func (a *app) doctor(ctx context.Context, args []string) error {
 			failed = true
 			continue
 		}
-		for _, c := range p.Doctor(ctx, acct) {
+		for _, c := range append(p.Doctor(ctx, acct), loginCheck(p, acct)) {
 			printCheck(a, c)
 			failed = failed || !c.OK
 		}
@@ -494,6 +538,7 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		defer t.Stop()
 		for {
 			eng.Beat()
+			eng.RefreshLogins()
 			writeTextfile()
 			select {
 			case <-ctx.Done():

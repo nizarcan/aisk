@@ -24,13 +24,16 @@ func TestRender(t *testing.T) {
 		WindowResetsAt: time.Unix(1796515200, 0), WindowUsedPercent: &used, WindowConfirmed: true,
 	})
 	out := Render(e, "v0.1.0")
+	if strings.Contains(out, "aisk_login_expires_timestamp_seconds{") {
+		t.Error("no credentials file: login expiry must be omitted")
+	}
 	for _, want := range []string{
 		`aisk_build_info{version="v0.1.0"} 1`,
 		`aisk_probe_success{provider="claude",account="work"} 1`,
 		`aisk_ping_success{provider="claude",account="work"} 0`,
 		`aisk_window_resets_timestamp_seconds{provider="claude",account="work"} 1796515200`,
 		`aisk_window_used_percent{provider="claude",account="work"} 4`,
-		`aisk_account_info{provider="claude",account="work",model="haiku",adopted="false"} 1`,
+		`aisk_account_info{provider="claude",account="work",model="haiku",adopted="false",plan=""} 1`,
 		"# TYPE aisk_heartbeat_timestamp_seconds gauge",
 	} {
 		if !strings.Contains(out, want) {

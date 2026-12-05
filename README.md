@@ -65,6 +65,18 @@ non-retiring `gpt-<version>-<family>` in the account's `codex debug models`
 catalog; `aisk doctor` shows the result (`luna -> gpt-6-luna`). A full model
 name is used as given.
 
+### How long logins last
+
+| Provider | What ends the login | aisk reports |
+|---|---|---|
+| `claude` | the refresh token, about four weeks after signing in (the 8-hour access token renews itself) | exact expiry from `refreshTokenExpiresAt` |
+| `codex` | the refresh token, which is opaque; OpenAI publishes no lifetime, and Codex renews the 10-day access token while the login is used (aisk's pings count) | no expiry; access-token expiry and the subscription's paid-through date |
+| `opencode-go` | nothing: a static API key and usage token, valid until revoked | no expiry |
+
+`aisk status` and `aisk doctor` show this per account; `doctor` fails the
+check within three days of a known expiry. Re-run `aisk login` for a managed
+account, or the provider's own login (`claude auth login`) for an adopted one.
+
 ## Running
 
 ```bash
@@ -141,7 +153,7 @@ node_exporter textfile collector). Every per-account series has `provider` and
 | Metric | Meaning |
 |---|---|
 | `aisk_heartbeat_timestamp_seconds` | daemon loop liveness |
-| `aisk_account_info{model,adopted}` | registered account |
+| `aisk_account_info{model,adopted,plan}` | registered account |
 | `aisk_paused` | 1 while paused |
 | `aisk_probe_success`, `aisk_last_probe_success_timestamp_seconds` | usage check health |
 | `aisk_ping_success`, `aisk_last_ping_timestamp_seconds`, `aisk_last_successful_ping_timestamp_seconds` | ping health |
@@ -149,11 +161,15 @@ node_exporter textfile collector). Every per-account series has `provider` and
 | `aisk_window_confirmed` | 1 when the window is confirmed as anchored |
 | `aisk_pings_in_budget`, `aisk_ping_budget_exhausted` | guardrail state |
 | `aisk_next_check_timestamp_seconds` | next scheduled check |
+| `aisk_login_expires_timestamp_seconds` | when a fresh login is needed (providers that publish it) |
+| `aisk_token_expires_timestamp_seconds` | short-lived access token expiry (renewed automatically) |
+| `aisk_subscription_active_until_timestamp_seconds` | subscription paid-through date carried by the login |
 | `aisk_build_info{version}` | build |
 
 Suggested alerts: heartbeat older than 30 min; `aisk_probe_success == 0` for
 30 min; `aisk_ping_success == 0` for 15 min; window end more than 30 min in
-the past; `aisk_ping_budget_exhausted == 1`. Exclude paused accounts with
+the past; `aisk_ping_budget_exhausted == 1`; login expiring within three days
+(`aisk_login_expires_timestamp_seconds - time() < 3 * 86400`). Exclude paused accounts with
 `unless on(provider, account) aisk_paused == 1`.
 
 ## Caveats

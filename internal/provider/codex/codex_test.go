@@ -170,3 +170,20 @@ func TestNewer(t *testing.T) {
 		t.Fatal("version ordering wrong")
 	}
 }
+
+func TestLoginInfo(t *testing.T) {
+	a := newAccount(t, time.Date(2026, 12, 15, 22, 53, 0, 0, time.UTC))
+	id := "x." + base64.RawURLEncoding.EncodeToString([]byte(
+		`{"exp":1,"https://api.openai.com/auth":{"chatgpt_subscription_active_until":"2026-12-10T21:34:27+00:00"}}`)) + ".y"
+	auth := fmt.Sprintf(`{"auth_mode":"chatgpt","tokens":{"access_token":%q,"id_token":%q,"account_id":"acct"}}`,
+		jwt(time.Date(2026, 12, 15, 22, 53, 0, 0, time.UTC)), id)
+	os.WriteFile(filepath.Join(a.HomeDir(), "auth.json"), []byte(auth), 0o600)
+	info, err := adapter{}.LoginInfo(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Plan != "plus" || !info.LoginExpiresAt.IsZero() || info.Note == "" ||
+		info.TokenExpiresAt.Day() != 15 || info.SubscriptionUntil.Day() != 10 {
+		t.Fatalf("info %+v", info)
+	}
+}

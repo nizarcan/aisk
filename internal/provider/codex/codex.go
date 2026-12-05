@@ -85,6 +85,7 @@ type authFile struct {
 	AuthMode string `json:"auth_mode"`
 	Tokens   *struct {
 		AccessToken string `json:"access_token"`
+		IDToken     string `json:"id_token"`
 		AccountID   string `json:"account_id"`
 	} `json:"tokens"`
 }
@@ -92,7 +93,8 @@ type authFile struct {
 type claims struct {
 	Exp  int64 `json:"exp"`
 	Auth struct {
-		Plan string `json:"chatgpt_plan_type"`
+		Plan        string `json:"chatgpt_plan_type"`
+		ActiveUntil string `json:"chatgpt_subscription_active_until"`
 	} `json:"https://api.openai.com/auth"`
 }
 
@@ -117,6 +119,7 @@ func decodeClaims(jwt string) (*claims, error) {
 type login struct {
 	token, accountID string
 	claims           *claims
+	idClaims         *claims
 }
 
 func readLogin(a *account.Account) (*login, error) {
@@ -134,7 +137,32 @@ func readLogin(a *account.Account) (*login, error) {
 	}
 	l := &login{token: f.Tokens.AccessToken, accountID: f.Tokens.AccountID}
 	l.claims, _ = decodeClaims(l.token)
+	if f.Tokens.IDToken != "" {
+		l.idClaims, _ = decodeClaims(f.Tokens.IDToken)
+	}
 	return l, nil
+}
+
+// LoginInfo: Codex's refresh token is opaque and OpenAI publishes no
+// lifetime for it; Codex renews the 10-day access token automatically while
+// the login is used (aisk's pings count). The ID token carries the
+// subscription's paid-through date as of the last renewal.
+func (adapter) LoginInfo(a *account.Account) (*provider.LoginInfo, error) {
+	l, err := readLogin(a)
+	if err != nil {
+		return nil, err
+	}
+	info := &provider.LoginInfo{Note: "refresh token has no published expiry; renewed automatically while in use"}
+	if l.claims != nil {
+		info.Plan = l.claims.Auth.Plan
+		if l.claims.Exp > 0 {
+			info.TokenExpiresAt = time.Unix(l.claims.Exp, 0)
+		}
+	}
+	if l.idClaims != nil {
+		info.SubscriptionUntil = provider.ParseTime(l.idClaims.Auth.ActiveUntil)
+	}
+	return info, nil
 }
 
 func (l *login) expired() bool {

@@ -120,3 +120,18 @@ func TestConfirmAt(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestLoginInfo(t *testing.T) {
+	a := newAccount(t, time.Now().Add(time.Hour))
+	refresh := time.Date(2027, 1, 2, 17, 3, 7, 0, time.UTC)
+	creds := `{"claudeAiOauth":{"accessToken":"tok","expiresAt":1796541547171,"refreshTokenExpiresAt":` +
+		strconv.FormatInt(refresh.UnixMilli(), 10) + `,"subscriptionType":"team"}}`
+	os.WriteFile(filepath.Join(a.HomeDir(), ".credentials.json"), []byte(creds), 0o600)
+	info, err := adapter{}.LoginInfo(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Plan != "team" || !info.LoginExpiresAt.Equal(refresh) || info.TokenExpiresAt.UnixMilli() != 1796541547171 {
+		t.Fatalf("info %+v", info)
+	}
+}

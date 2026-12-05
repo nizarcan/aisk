@@ -67,6 +67,9 @@ func Render(e *engine.Engine, version string) string {
 		{name: "aisk_pings_in_budget", help: "Unconfirmed pings in the current budget period."},
 		{name: "aisk_ping_budget_exhausted", help: "1 while the ping budget blocks further pings."},
 		{name: "aisk_next_check_timestamp_seconds", help: "When the account is checked next."},
+		{name: "aisk_login_expires_timestamp_seconds", help: "When the login ends and a fresh login is needed (only for providers that publish it)."},
+		{name: "aisk_token_expires_timestamp_seconds", help: "When the short-lived access token expires (renewed automatically by the provider CLI)."},
+		{name: "aisk_subscription_active_until_timestamp_seconds", help: "Subscription paid-through date carried by the login, as of its last token renewal."},
 	}
 	byName := map[string]*family{}
 	for _, f := range fams {
@@ -81,7 +84,20 @@ func Render(e *engine.Engine, version string) string {
 	for _, s := range snaps {
 		a, st := s.Account, s.State
 		l := fmt.Sprintf(`provider="%s",account="%s"`, esc(a.Provider), esc(a.Name))
-		byName["aisk_account_info"].add(fmt.Sprintf(`%s,model="%s",adopted="%t"`, l, esc(s.Model), a.Adopted), 1)
+		plan := ""
+		if s.Login != nil {
+			plan = s.Login.Plan
+			if !s.Login.LoginExpiresAt.IsZero() {
+				byName["aisk_login_expires_timestamp_seconds"].add(l, ts(s.Login.LoginExpiresAt))
+			}
+			if !s.Login.TokenExpiresAt.IsZero() {
+				byName["aisk_token_expires_timestamp_seconds"].add(l, ts(s.Login.TokenExpiresAt))
+			}
+			if !s.Login.SubscriptionUntil.IsZero() {
+				byName["aisk_subscription_active_until_timestamp_seconds"].add(l, ts(s.Login.SubscriptionUntil))
+			}
+		}
+		byName["aisk_account_info"].add(fmt.Sprintf(`%s,model="%s",adopted="%t",plan="%s"`, l, esc(s.Model), a.Adopted, esc(plan)), 1)
 		byName["aisk_paused"].add(l, b2f(s.Paused))
 		if st.ProbeKnown {
 			byName["aisk_probe_success"].add(l, b2f(st.ProbeOK))

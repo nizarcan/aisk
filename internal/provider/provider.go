@@ -49,6 +49,21 @@ type LoginOptions struct {
 	ExtraArgs []string
 }
 
+// LoginInfo describes how long an account's login lasts.
+type LoginInfo struct {
+	Plan string
+	// LoginExpiresAt is when only a fresh login fixes the account (e.g. the
+	// refresh token's end); zero when the provider publishes no expiry.
+	LoginExpiresAt time.Time
+	// TokenExpiresAt is the short-lived access token's end; the CLI renews
+	// it automatically.
+	TokenExpiresAt time.Time
+	// SubscriptionUntil is the paid-through date, when the login carries it.
+	SubscriptionUntil time.Time
+	// Note explains a missing LoginExpiresAt.
+	Note string
+}
+
 // Check is one doctor result.
 type Check struct {
 	Name   string
@@ -78,6 +93,8 @@ type Provider interface {
 	Ping(ctx context.Context, a *account.Account) (*PingResult, error)
 	// Doctor checks the CLI, login, and usage endpoint without pinging.
 	Doctor(ctx context.Context, a *account.Account) []Check
+	// LoginInfo reads the login's lifetime from local files (no network).
+	LoginInfo(a *account.Account) (*LoginInfo, error)
 }
 
 var registry = map[string]Provider{}

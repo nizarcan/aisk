@@ -84,9 +84,10 @@ func envFor(a *account.Account) []string {
 
 type credentials struct {
 	OAuth struct {
-		AccessToken      string  `json:"accessToken"`
-		ExpiresAt        float64 `json:"expiresAt"`
-		SubscriptionType string  `json:"subscriptionType"`
+		AccessToken           string  `json:"accessToken"`
+		ExpiresAt             float64 `json:"expiresAt"`
+		RefreshTokenExpiresAt float64 `json:"refreshTokenExpiresAt"`
+		SubscriptionType      string  `json:"subscriptionType"`
 	} `json:"claudeAiOauth"`
 }
 
@@ -104,6 +105,31 @@ func readCredentials(a *account.Account) (*credentials, error) {
 		return nil, fmt.Errorf("%w: no OAuth login in %s", provider.ErrNotLoggedIn, path)
 	}
 	return &c, nil
+}
+
+func msTime(ms float64) time.Time {
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(int64(ms))
+}
+
+// LoginInfo: the refresh token ends the login (about four weeks after
+// signing in); the access token lasts hours and is renewed by Claude Code.
+func (adapter) LoginInfo(a *account.Account) (*provider.LoginInfo, error) {
+	c, err := readCredentials(a)
+	if err != nil {
+		return nil, err
+	}
+	info := &provider.LoginInfo{
+		Plan:           c.OAuth.SubscriptionType,
+		LoginExpiresAt: msTime(c.OAuth.RefreshTokenExpiresAt),
+		TokenExpiresAt: msTime(c.OAuth.ExpiresAt),
+	}
+	if info.LoginExpiresAt.IsZero() {
+		info.Note = "credentials carry no refresh-token expiry"
+	}
+	return info, nil
 }
 
 func token(a *account.Account) (string, error) {
