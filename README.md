@@ -18,9 +18,13 @@ boundary, the ping, and a confirmation.
 ## Install
 
 ```bash
-make install                       # builds into ~/.local/bin/aisk
-# or download a release tarball (linux/amd64, linux/arm64, darwin/arm64)
+brew install nizarcan/tap/aisk     # macOS and Linux (Homebrew)
+brew services start aisk           # run the daemon (launchd / systemd)
 ```
+
+Or download a release tarball (linux/amd64, linux/arm64, darwin/amd64,
+darwin/arm64) from the releases page, or build from source with
+`make install` (into `~/.local/bin`).
 
 ## Accounts
 
