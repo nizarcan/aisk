@@ -10,7 +10,6 @@ set -eu
 
 tag=${1:?usage: formula.sh <tag> <SHA256SUMS>}
 sums=${2:?usage: formula.sh <tag> <SHA256SUMS>}
-version=${tag#v}
 base="https://github.com/nizarcan/aisk/releases/download/${tag}"
 
 sha() {
@@ -33,7 +32,6 @@ cat <<EOF
 class Aisk < Formula
   desc "Keeps Claude, Codex and OpenCode Go 5-hour usage windows rolling"
   homepage "https://github.com/nizarcan/aisk"
-  version "${version}"
   license "MIT"
 
   on_macos do
