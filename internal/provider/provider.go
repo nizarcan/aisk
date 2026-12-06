@@ -64,6 +64,10 @@ type LoginInfo struct {
 	Note string
 }
 
+// LoginWarnBefore is how early an expiring login is flagged (status,
+// doctor, health).
+const LoginWarnBefore = 3 * 24 * time.Hour
+
 // Check is one doctor result.
 type Check struct {
 	Name   string

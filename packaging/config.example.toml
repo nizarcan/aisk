@@ -7,9 +7,22 @@
 # whatever the provider reports.
 max_pings_per_window = 3
 
+[http]
+# The status server is off unless enabled here or with `aisk run --http`
+# (flags override these values). Use `enabled` for service managers that
+# run a plain `aisk run`, such as `brew services`.
+enabled = false
+host = "127.0.0.1"
+port = 9878
+# Serve /usage, which reads every account's usage endpoint on each request.
+live_usage = false
+# A live read younger than this is served again instead of querying the
+# provider ("0s" = query on every request).
+min_interval = "10s"
+# Time limit for one live read of one account.
+probe_timeout = "10s"
+
 [metrics]
-# Prometheus /metrics endpoint; empty disables (default).
-listen = "127.0.0.1:9877"
 # node_exporter textfile collector output; empty disables (default).
 # textfile = "/var/lib/keepalive-metrics/aisk.prom"
 # How often the textfile is rewritten (it is also rewritten on every change).

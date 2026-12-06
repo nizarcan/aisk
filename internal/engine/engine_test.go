@@ -287,3 +287,34 @@ func TestLateWindowIsNotPingedAgain(t *testing.T) {
 		t.Fatalf("late window not confirmed: pings=%d confirmed=%v", f.pings, st.WindowConfirmed)
 	}
 }
+
+func TestUsageKeptAndLiveReadsWin(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &fake{t: t, clock: clock, anchors: true}
+	f.probeFn = func() (*window.Usage, error) {
+		return &window.Usage{
+			Session: window.Window{Name: "five_hour", ResetsAt: clock.Add(time.Hour), UsedPercent: 20, HasUsed: true},
+			Others:  []window.Window{{Name: "weekly", UsedPercent: 40, HasUsed: true}},
+		}, nil
+	}
+	_, st := step(t, e, a, f, clock)
+	if st.Usage == nil || len(st.Usage.Others) != 1 || !st.UsageAt.Equal(*clock) {
+		t.Fatalf("usage not kept: %+v at %s", st.Usage, st.UsageAt)
+	}
+	reloaded, _ := state.Load(a)
+	if reloaded.Usage == nil || reloaded.Usage.Others[0].Name != "weekly" {
+		t.Fatalf("usage not persisted: %+v", reloaded.Usage)
+	}
+
+	live := &window.Usage{Session: window.Window{Name: "five_hour", UsedPercent: 75, HasUsed: true}}
+	e.ObserveUsage(a.ID(), live, clock.Add(time.Minute))
+	// An engine record with an older report must not overwrite the live one.
+	e.Record(a, f, st)
+	sn, _ := e.Snapshot(a.ID())
+	if sn.Usage != live {
+		t.Fatalf("live usage overwritten: %+v", sn.Usage)
+	}
+	if !sn.BusySince.IsZero() {
+		t.Fatal("busy flag left set after Step")
+	}
+}

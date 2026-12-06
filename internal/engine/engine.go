@@ -42,7 +42,7 @@ type Options struct {
 	PostPingDelay time.Duration
 }
 
-// Snapshot is the latest known state of one account, for metrics.
+// Snapshot is the latest known state of one account, for exporters.
 type Snapshot struct {
 	Account *account.Account
 	Model   string
@@ -50,6 +50,23 @@ type Snapshot struct {
 	Paused  bool
 	// Login is the login lifetime (nil when it cannot be read).
 	Login *provider.LoginInfo
+	// Usage is the newest full usage report, from the engine's own checks
+	// or from live reads (ObserveUsage); nil before the first one.
+	Usage   *window.Usage
+	UsageAt time.Time
+	// Started is when the daemon began supervising the account.
+	Started time.Time
+	// BusySince is set while a check/ping cycle is running.
+	BusySince time.Time
+}
+
+// ScanStatus is the health of the account-registry rescans.
+type ScanStatus struct {
+	LastOK time.Time
+	// Error is the last scan's error ("" when it worked), failing since
+	// ErrorSince.
+	Error      string
+	ErrorSince time.Time
 }
 
 // Engine applies the policy and keeps snapshots for exporters.
@@ -57,6 +74,9 @@ type Engine struct {
 	opts      Options
 	mu        sync.Mutex
 	snaps     map[string]Snapshot
+	started   map[string]time.Time
+	busy      map[string]time.Time
+	scan      ScanStatus
 	heartbeat time.Time
 }
 
@@ -74,7 +94,7 @@ func New(opts Options) *Engine {
 	if opts.PostPingDelay <= 0 {
 		opts.PostPingDelay = 3 * time.Second
 	}
-	return &Engine{opts: opts, snaps: map[string]Snapshot{}}
+	return &Engine{opts: opts, snaps: map[string]Snapshot{}, started: map[string]time.Time{}, busy: map[string]time.Time{}}
 }
 
 func (e *Engine) now() time.Time { return e.opts.Now() }
@@ -91,21 +111,91 @@ func (e *Engine) Snapshots() ([]Snapshot, time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	out := make([]Snapshot, 0, len(e.snaps))
-	for _, s := range e.snaps {
+	for id, s := range e.snaps {
+		s.Started, s.BusySince = e.started[id], e.busy[id]
 		out = append(out, s)
 	}
 	return out, e.heartbeat
+}
+
+// Snapshot returns one account's snapshot.
+func (e *Engine) Snapshot(id string) (Snapshot, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s, ok := e.snaps[id]
+	s.Started, s.BusySince = e.started[id], e.busy[id]
+	return s, ok
+}
+
+// Scan returns the account-registry scan health.
+func (e *Engine) Scan() ScanStatus {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.scan
+}
+
+func (e *Engine) scanned(err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.now()
+	if err == nil {
+		e.scan = ScanStatus{LastOK: now}
+		return
+	}
+	if e.scan.Error == "" {
+		e.scan.ErrorSince = now
+	}
+	e.scan.Error = err.Error()
 }
 
 // Record stores a snapshot (also used to seed state before the first step).
 func (e *Engine) Record(a *account.Account, p provider.Provider, st *state.State) {
 	login, _ := p.LoginInfo(a)
 	e.mu.Lock()
-	e.snaps[a.ID()] = Snapshot{Account: a, Model: provider.Model(p, a), State: *st, Paused: state.Paused(a), Login: login}
+	s := Snapshot{Account: a, Model: provider.Model(p, a), State: *st, Paused: state.Paused(a), Login: login,
+		Usage: st.Usage, UsageAt: st.UsageAt}
+	// A live read newer than the engine's own check wins.
+	if old, ok := e.snaps[a.ID()]; ok && old.UsageAt.After(s.UsageAt) {
+		s.Usage, s.UsageAt = old.Usage, old.UsageAt
+	}
+	e.snaps[a.ID()] = s
 	e.mu.Unlock()
 	if e.opts.OnUpdate != nil {
 		e.opts.OnUpdate()
 	}
+}
+
+// ObserveUsage records a usage report read outside the engine (live HTTP
+// reads). It only updates what is displayed, never the keepalive decisions.
+func (e *Engine) ObserveUsage(id string, u *window.Usage, at time.Time) {
+	e.mu.Lock()
+	s, ok := e.snaps[id]
+	if !ok || !at.After(s.UsageAt) {
+		e.mu.Unlock()
+		return
+	}
+	s.Usage, s.UsageAt = u, at
+	e.snaps[id] = s
+	e.mu.Unlock()
+	if e.opts.OnUpdate != nil {
+		e.opts.OnUpdate()
+	}
+}
+
+func (e *Engine) setBusy(id string, on bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if on {
+		e.busy[id] = e.now()
+	} else {
+		delete(e.busy, id)
+	}
+}
+
+func (e *Engine) setStarted(id string) {
+	e.mu.Lock()
+	e.started[id] = e.now()
+	e.mu.Unlock()
 }
 
 // RefreshLogins re-reads every account's login lifetime and paused flag
@@ -128,6 +218,8 @@ func (e *Engine) RefreshLogins() {
 func (e *Engine) Forget(id string) {
 	e.mu.Lock()
 	delete(e.snaps, id)
+	delete(e.started, id)
+	delete(e.busy, id)
 	e.mu.Unlock()
 }
 
@@ -154,6 +246,8 @@ func earliest(a, b time.Time) time.Time {
 // to wait before the next one. force pings regardless of the window (manual
 // `aisk ping --force`).
 func (e *Engine) Step(ctx context.Context, a *account.Account, p provider.Provider, force bool) (time.Duration, *state.State, error) {
+	e.setBusy(a.ID(), true)
+	defer e.setBusy(a.ID(), false)
 	lock, err := state.LockAccount(a)
 	if err != nil {
 		return time.Minute, nil, err
@@ -171,6 +265,14 @@ func (e *Engine) Step(ctx context.Context, a *account.Account, p provider.Provid
 	}
 	e.Record(a, p, st)
 	return d, st, nil
+}
+
+// keepUsage stores a successful usage report in the state.
+func keepUsage(st *state.State, u *window.Usage, at time.Time) {
+	if u.Session.HasUsed {
+		st.WindowUsedPercent = ptr(u.Session.UsedPercent)
+	}
+	st.Usage, st.UsageAt = u, at
 }
 
 func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provider, st *state.State, force bool) time.Duration {
@@ -195,9 +297,7 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		}
 		st.ProbeKnown, st.ProbeOK, st.ProbeError = true, true, ""
 		st.LastProbeOK, st.ProbeFailures, st.AuthNeedRefresh = now, 0, false
-		if u.Session.HasUsed {
-			st.WindowUsedPercent = ptr(u.Session.UsedPercent)
-		}
+		keepUsage(st, u, now)
 		dec = e.judge(st, u.Session, now, params, log)
 
 	case errors.Is(perr, provider.ErrAuthExpired):
@@ -362,9 +462,7 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 	}
 	st.ProbeKnown, st.ProbeOK, st.ProbeError = true, true, ""
 	st.LastProbeOK, st.ProbeFailures, st.AuthNeedRefresh = now, 0, false
-	if u.Session.HasUsed {
-		st.WindowUsedPercent = ptr(u.Session.UsedPercent)
-	}
+	keepUsage(st, u, now)
 	resets := u.Session.ResetsAt
 	if resets.IsZero() || !resets.After(pingAt) {
 		// Remember the ping: a window that shows up later is this ping's

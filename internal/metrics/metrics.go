@@ -1,12 +1,9 @@
 // Package metrics renders engine snapshots in the Prometheus text format and
-// serves them over HTTP or writes them to a node_exporter textfile.
+// writes them to a node_exporter textfile (the HTTP server is in httpapi).
 package metrics
 
 import (
-	"context"
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +12,7 @@ import (
 
 	"github.com/nizarcan/aisk/internal/account"
 	"github.com/nizarcan/aisk/internal/engine"
+	"github.com/nizarcan/aisk/internal/window"
 )
 
 type family struct {
@@ -70,6 +68,10 @@ func Render(e *engine.Engine, version string) string {
 		{name: "aisk_login_expires_timestamp_seconds", help: "When the login ends and a fresh login is needed (only for providers that publish it)."},
 		{name: "aisk_token_expires_timestamp_seconds", help: "When the short-lived access token expires (renewed automatically by the provider CLI)."},
 		{name: "aisk_subscription_active_until_timestamp_seconds", help: "Subscription paid-through date carried by the login, as of its last token renewal."},
+		{name: "aisk_usage_checked_timestamp_seconds", help: "When the usage windows below were last read."},
+		{name: "aisk_usage_used_percent", help: "Usage of each provider window (session, weekly, ...) when last read."},
+		{name: "aisk_usage_resets_timestamp_seconds", help: "When each provider window resets."},
+		{name: "aisk_usage_limited", help: "1 while the provider reports the window's limit as reached."},
 	}
 	byName := map[string]*family{}
 	for _, f := range fams {
@@ -126,6 +128,19 @@ func Render(e *engine.Engine, version string) string {
 		if !st.NextCheck.IsZero() {
 			byName["aisk_next_check_timestamp_seconds"].add(l, ts(st.NextCheck))
 		}
+		if s.Usage != nil {
+			byName["aisk_usage_checked_timestamp_seconds"].add(l, ts(s.UsageAt))
+			for _, w := range append([]window.Window{s.Usage.Session}, s.Usage.Others...) {
+				wl := fmt.Sprintf(`%s,window="%s"`, l, esc(w.Name))
+				if w.HasUsed {
+					byName["aisk_usage_used_percent"].add(wl, w.UsedPercent)
+				}
+				if !w.ResetsAt.IsZero() {
+					byName["aisk_usage_resets_timestamp_seconds"].add(wl, ts(w.ResetsAt))
+				}
+				byName["aisk_usage_limited"].add(wl, b2f(w.Limited))
+			}
+		}
 	}
 
 	var b strings.Builder
@@ -149,29 +164,4 @@ func WriteTextfile(path, text string) error {
 		return err
 	}
 	return account.WriteFileAtomic(path, []byte(text), 0o644)
-}
-
-// Serve exposes /metrics on addr until ctx ends.
-func Serve(ctx context.Context, addr string, render func() string) error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		fmt.Fprint(w, render())
-	})
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "ok") })
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		<-ctx.Done()
-		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(sctx)
-	}()
-	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		return err
-	}
-	return nil
 }

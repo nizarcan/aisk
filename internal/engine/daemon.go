@@ -30,6 +30,7 @@ func (e *Engine) Run(ctx context.Context) error {
 
 	scan := func() {
 		accts, err := account.List()
+		e.scanned(err)
 		if err != nil {
 			log.Error("account scan failed", "err", err)
 			return
@@ -49,6 +50,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			if st, err := state.Load(a); err == nil {
 				e.Record(a, p, st)
 			}
+			e.setStarted(id)
 			wctx, cancel := context.WithCancel(ctx)
 			w := &worker{cancel: cancel, done: make(chan struct{})}
 			workers[id] = w
@@ -80,6 +82,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			wg.Wait()
 			return nil
 		case <-tick.C:
+			e.Beat()
 			scan()
 		}
 	}

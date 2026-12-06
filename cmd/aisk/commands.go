@@ -5,7 +5,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/nizarcan/aisk/internal/account"
 	"github.com/nizarcan/aisk/internal/engine"
+	"github.com/nizarcan/aisk/internal/httpapi"
 	"github.com/nizarcan/aisk/internal/metrics"
 	"github.com/nizarcan/aisk/internal/paths"
 	"github.com/nizarcan/aisk/internal/provider"
@@ -349,9 +352,6 @@ func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
 	tw.Flush()
 }
 
-// loginWarnBefore is how early status and doctor flag an expiring login.
-const loginWarnBefore = 3 * 24 * time.Hour
-
 func describeLogin(p provider.Provider, acct *account.Account) string {
 	info, err := p.LoginInfo(acct)
 	if err != nil {
@@ -382,10 +382,10 @@ func loginCheck(p provider.Provider, acct *account.Account) provider.Check {
 	}
 	left := time.Until(info.LoginExpiresAt)
 	detail := "expires " + fmtWhen(info.LoginExpiresAt)
-	if left < loginWarnBefore {
+	if left < provider.LoginWarnBefore {
 		detail += "; log in again soon"
 	}
-	return provider.Check{Name: "login expiry", OK: left >= loginWarnBefore, Detail: detail}
+	return provider.Check{Name: "login expiry", OK: left >= provider.LoginWarnBefore, Detail: detail}
 }
 
 func (a *app) ping(ctx context.Context, args []string) error {
@@ -497,9 +497,52 @@ func (a *app) doctor(ctx context.Context, args []string) error {
 	return nil
 }
 
+// httpSettings resolves the HTTP server settings of `aisk run` from flags and
+// config. ok is false when the server stays off (plain `aisk run`).
+type httpSettings struct {
+	addr, host string
+	live       bool
+	legacy     bool // enabled by the deprecated [metrics] listen
+}
+
+func (a *app) parseRun(args []string) (httpSettings, bool, error) {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	cfg := a.cfg.HTTP
+	enable := fs.Bool("http", false, "serve health, status and metrics over HTTP")
+	var port int
+	fs.IntVar(&port, "p", cfg.Port, "HTTP port (implies --http)")
+	fs.IntVar(&port, "port", cfg.Port, "HTTP port (implies --http)")
+	host := fs.String("host", cfg.Host, "HTTP bind address (implies --http)")
+	live := fs.Bool("live-usage", cfg.LiveUsage, "serve /usage, read live from the providers per request (implies --http)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return httpSettings{}, false, err
+	}
+	if len(pos) > 0 {
+		return httpSettings{}, false, usagef("run takes no positional arguments")
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if port <= 0 || port > 65535 {
+		return httpSettings{}, false, usagef("run: port must be 1-65535")
+	}
+	hs := httpSettings{addr: net.JoinHostPort(*host, strconv.Itoa(port)), host: *host, live: *live}
+	switch {
+	case set["http"] && !*enable: // --http=false overrides [http] enabled
+		return hs, false, nil
+	case *enable || set["p"] || set["port"] || set["host"] || set["live-usage"] || cfg.Enabled:
+		return hs, true, nil
+	case a.cfg.Metrics.Listen != "":
+		h, _, _ := net.SplitHostPort(a.cfg.Metrics.Listen)
+		return httpSettings{addr: a.cfg.Metrics.Listen, host: h, live: *live, legacy: true}, true, nil
+	}
+	return hs, false, nil
+}
+
 func (a *app) daemon(ctx context.Context, args []string) error {
-	if len(args) > 0 {
-		return usagef("run takes no arguments besides --config")
+	hs, serveHTTP, err := a.parseRun(args)
+	if err != nil {
+		return err
 	}
 	log := newLogger(a.cfg, a.stderr, false)
 	lock, err := engine.DaemonLock(paths.StateDir())
@@ -523,13 +566,35 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		}
 	}
 	eng = engine.New(engine.Options{MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow, Logger: log, OnUpdate: writeTextfile})
+	httpAddr := ""
+	if serveHTTP {
+		httpAddr = hs.addr
+	}
 	log.Info("aisk starting", "version", version, "data", paths.DataDir(), "state", paths.StateDir(),
-		"metrics_listen", a.cfg.Metrics.Listen, "metrics_textfile", a.cfg.Metrics.Textfile)
+		"http", httpAddr, "live_usage", serveHTTP && hs.live, "metrics_textfile", a.cfg.Metrics.Textfile)
 
-	if addr := a.cfg.Metrics.Listen; addr != "" {
+	if serveHTTP {
+		if hs.legacy {
+			log.Warn("[metrics] listen is deprecated; use `aisk run --http -p PORT` or [http] enabled = true")
+		}
+		if hs.live && !httpapi.IsLoopback(hs.host) {
+			log.Warn("live usage is served on a non-loopback address; every request to /usage queries the providers with your logins",
+				"addr", hs.addr)
+		}
+		// Bind before starting: a configured server that cannot listen is
+		// a startup error, not a silent log line.
+		ln, err := net.Listen("tcp", hs.addr)
+		if err != nil {
+			return fmt.Errorf("http: %w", err)
+		}
+		srv := httpapi.New(ctx, httpapi.Options{
+			Engine: eng, Version: version, Logger: log, LiveUsage: hs.live,
+			MinInterval: a.cfg.HTTP.MinInterval.Duration, ProbeTimeout: a.cfg.HTTP.ProbeTimeout.Duration,
+		})
+		log.Info("http listening", "addr", ln.Addr().String(), "live_usage", hs.live)
 		go func() {
-			if err := metrics.Serve(ctx, addr, render); err != nil {
-				log.Error("metrics server failed", "addr", addr, "err", err)
+			if err := httpapi.Serve(ctx, ln, srv.Handler()); err != nil {
+				log.Error("http server failed", "addr", hs.addr, "err", err)
 			}
 		}()
 	}
@@ -537,7 +602,6 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		t := time.NewTicker(a.cfg.Metrics.Interval.Duration)
 		defer t.Stop()
 		for {
-			eng.Beat()
 			eng.RefreshLogins()
 			writeTextfile()
 			select {

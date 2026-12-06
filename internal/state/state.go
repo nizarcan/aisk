@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/window"
 )
 
 // Pending is a ping whose window has not been confirmed yet.
@@ -47,6 +48,10 @@ type State struct {
 	WindowConfirmed   bool      `json:"window_confirmed,omitempty"`
 	LastConfirmed     time.Time `json:"last_confirmed,omitzero"`
 	Pending           *Pending  `json:"pending,omitempty"`
+
+	// Usage is the last full usage report (every window), for display.
+	Usage   *window.Usage `json:"usage,omitempty"`
+	UsageAt time.Time     `json:"usage_at,omitzero"`
 
 	NextCheck time.Time `json:"next_check,omitzero"`
 	Reason    string    `json:"reason,omitempty"`

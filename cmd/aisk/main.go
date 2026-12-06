@@ -37,8 +37,12 @@ Usage:
   aisk pause <account> | aisk resume <account>
   aisk remove <account> [--purge]
   aisk doctor [account...]
-  aisk run [--config FILE]
+  aisk run [--http [-p PORT] [--host ADDR] [--live-usage]]
   aisk version
+
+aisk run only keeps windows alive. --http also serves /livez, /healthz,
+/status and /metrics (default 127.0.0.1:9878); --live-usage adds /usage,
+which reads every account's usage live on each request.
 
 Accounts are named provider:name (e.g. claude:work). Providers: %s.
 Global flag: --config FILE (default %s).

@@ -10,21 +10,21 @@ import (
 // Window is one usage limit window as a provider reports it.
 type Window struct {
 	// Name is the provider's label ("five_hour", "rolling", "weekly", ...).
-	Name string
+	Name string `json:"name"`
 	// ResetsAt is when the window ends; zero when none is running.
-	ResetsAt time.Time
+	ResetsAt time.Time `json:"resets_at,omitzero"`
 	// UsedPercent is the share of the window's limit already used.
-	UsedPercent float64
-	HasUsed     bool
+	UsedPercent float64 `json:"used_percent,omitempty"`
+	HasUsed     bool    `json:"has_used,omitempty"`
 	// Limited is true when the provider reports the limit as reached.
-	Limited bool
+	Limited bool `json:"limited,omitempty"`
 }
 
 // Usage is a provider's usage report: the session window the keepalive acts
 // on, plus the other windows for display.
 type Usage struct {
-	Session Window
-	Others  []Window
+	Session Window   `json:"session"`
+	Others  []Window `json:"others,omitempty"`
 }
 
 // Params tune the decision for one provider.

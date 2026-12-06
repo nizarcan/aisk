@@ -25,13 +25,36 @@ func (d *Duration) UnmarshalText(b []byte) error {
 	return nil
 }
 
+// HTTP configures the optional status server of `aisk run`. It is off unless
+// Enabled is set or `aisk run --http` is used; flags override these values.
+type HTTP struct {
+	Enabled bool   `toml:"enabled"`
+	Host    string `toml:"host"`
+	Port    int    `toml:"port"`
+	// LiveUsage enables /usage, which reads the usage endpoints per request.
+	LiveUsage bool `toml:"live_usage"`
+	// MinInterval: a live read younger than this is served again instead of
+	// querying the provider (0 = query on every request).
+	MinInterval Duration `toml:"min_interval"`
+	// ProbeTimeout bounds one live read of one account.
+	ProbeTimeout Duration `toml:"probe_timeout"`
+}
+
+// Default HTTP settings.
+const (
+	DefaultHTTPHost = "127.0.0.1"
+	DefaultHTTPPort = 9878
+)
+
 // Config is config.toml.
 type Config struct {
 	Engine struct {
 		MaxPingsPerWindow int `toml:"max_pings_per_window"`
 	} `toml:"engine"`
+	HTTP    HTTP `toml:"http"`
 	Metrics struct {
-		// Listen is the /metrics address ("127.0.0.1:9877"); empty disables.
+		// Listen is deprecated: the old way to enable the HTTP server at an
+		// address. Use [http] or `aisk run --http`.
 		Listen string `toml:"listen"`
 		// Textfile is a node_exporter textfile path; empty disables.
 		Textfile string `toml:"textfile"`
@@ -52,6 +75,9 @@ func Load(path string) (*Config, error) {
 	c := &Config{}
 	c.Engine.MaxPingsPerWindow = 3
 	c.Metrics.Interval.Duration = 30 * time.Second
+	c.HTTP.Host, c.HTTP.Port = DefaultHTTPHost, DefaultHTTPPort
+	c.HTTP.MinInterval.Duration = 10 * time.Second
+	c.HTTP.ProbeTimeout.Duration = 10 * time.Second
 	if path == "" {
 		path = paths.ConfigFile()
 	}
@@ -70,6 +96,12 @@ func Load(path string) (*Config, error) {
 	}
 	if c.Metrics.Interval.Duration < 5*time.Second {
 		c.Metrics.Interval.Duration = 5 * time.Second
+	}
+	if c.HTTP.Port <= 0 || c.HTTP.Port > 65535 {
+		return nil, fmt.Errorf("%s: http.port must be 1-65535", path)
+	}
+	if c.HTTP.MinInterval.Duration < 0 || c.HTTP.ProbeTimeout.Duration <= 0 {
+		return nil, fmt.Errorf("%s: http.min_interval must be >= 0 and http.probe_timeout positive", path)
 	}
 	c.Metrics.Textfile = paths.Expand(c.Metrics.Textfile)
 	return c, nil

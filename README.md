@@ -99,7 +99,8 @@ aisk ping claude:work       # one check/act cycle now
 aisk ping claude:work --force   # ping even while a window is running
 aisk pause claude:work      # stop pinging (aisk resume to undo)
 aisk doctor                 # CLI, login and usage endpoint checks, no ping
-aisk run                    # the daemon
+aisk run                    # the daemon (keepalive only)
+aisk run --http -p 9878 --live-usage   # plus the HTTP status server
 ```
 
 As a systemd user service:
@@ -158,10 +159,43 @@ Layout:
 ~/.local/state/aisk/<provider>/<name>/                        state.json, paused, ping workdir
 ```
 
+## HTTP status server
+
+`aisk run` only keeps windows alive. `--http` adds a small HTTP server
+(default `127.0.0.1:9878`; `-p/--port` and `--host` imply `--http`):
+
+| Endpoint | Returns |
+|---|---|
+| `GET /livez` | `ok` while the process is up |
+| `GET /healthz` | JSON health; 503 when the daemon is not doing its job (a stalled account worker or supervisor loop, a failing account scan). Failing usage checks or pings, an exhausted ping budget and an expiring login are `degraded`: still 200, since a restart does not fix them, unless `?strict=1` |
+| `GET /status`, `/status/{provider:name}` | the daemon's view of each account: state, window, next check, last ping, budget, login lifetime, health, and every usage window (session, weekly, ...) as of its last read. Makes no outbound calls |
+| `GET /metrics` | Prometheus metrics (below) |
+| `GET /usage`, `/usage/{provider:name}` | only with `--live-usage`: reads every account's usage endpoint now, concurrently, and returns all windows |
+
+Live usage details:
+
+- Concurrent requests for an account share one read. A read younger than
+  `[http] min_interval` (default 10s, `0s` = read on every request) is served
+  again, marked `"cached": true`. Every entry carries `fetched_at`.
+- A failed read reports `error` (and `token_expired` for an expired access
+  token, which only the provider CLI renews, on aisk's next ping), plus the
+  daemon's `last_known` report. `/usage` returns 502 only when every read
+  failed.
+- Live reads update what `/status` and `/metrics` show, never the keepalive
+  decisions.
+- The usage endpoints are undocumented; a dashboard polling every few
+  seconds sends that many authenticated requests per account. aisk warns when
+  live usage listens on a non-loopback address.
+
+For `brew services` or a unit you do not want to edit, set `[http] enabled =
+true` (and `live_usage`) in the config instead of passing flags. The old
+`[metrics] listen` still enables the server at that address but is
+deprecated.
+
 ## Metrics
 
-Served on `[metrics] listen` and/or written to `[metrics] textfile` (for the
-node_exporter textfile collector). Every per-account series has `provider` and
+Served on `/metrics` (with `--http`) and/or written to `[metrics] textfile`
+(for the node_exporter textfile collector). Every per-account series has `provider` and
 `account` labels.
 
 | Metric | Meaning |
@@ -178,6 +212,8 @@ node_exporter textfile collector). Every per-account series has `provider` and
 | `aisk_login_expires_timestamp_seconds` | when a fresh login is needed (providers that publish it) |
 | `aisk_token_expires_timestamp_seconds` | short-lived access token expiry (renewed automatically) |
 | `aisk_subscription_active_until_timestamp_seconds` | subscription paid-through date carried by the login |
+| `aisk_usage_used_percent{window}`, `aisk_usage_resets_timestamp_seconds{window}`, `aisk_usage_limited{window}` | every provider window (session, weekly, ...) as last read |
+| `aisk_usage_checked_timestamp_seconds` | when those windows were read |
 | `aisk_build_info{version}` | build |
 
 Suggested alerts: heartbeat older than 30 min; `aisk_probe_success == 0` for
