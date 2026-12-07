@@ -5,7 +5,8 @@
 // only), and secrets/ provider tokens aisk needs itself (mode 0700/0600).
 // aisk never copies or writes provider credentials: a managed account gets a
 // fresh login inside home/, an adopted account points at a login the CLI
-// already maintains elsewhere.
+// already maintains elsewhere. The one exception is a rename, which carries
+// a managed login stored outside home/ (the macOS Keychain) along.
 package account
 
 import (
@@ -171,6 +172,84 @@ func Remove(a *Account, purge bool) error {
 		return err
 	}
 	return os.RemoveAll(a.StateDir())
+}
+
+// Registered reports whether the account's metadata is still on disk (a
+// rename or remove unregisters it).
+func (a *Account) Registered() bool {
+	_, err := os.Stat(filepath.Join(a.Dir(), "account.json"))
+	return err == nil
+}
+
+// ErrExists reports that a rename target is taken.
+var ErrExists = errors.New("already exists")
+
+// MoveTarget is a renamed to newName, checked to be free: no registry or
+// state directory may exist under the new name (a `remove` without --purge
+// leaves both behind).
+func MoveTarget(a *Account, newName string) (*Account, error) {
+	if !ValidName(newName) {
+		return nil, fmt.Errorf("invalid name %q: use lowercase letters, digits, '-' and '_' (max 32)", newName)
+	}
+	to := *a
+	to.Name, to.dir = newName, ""
+	if to.ID() == a.ID() {
+		return nil, fmt.Errorf("%s: new name is the same", a.ID())
+	}
+	for _, d := range []string{to.Dir(), to.StateDir()} {
+		if _, err := os.Lstat(d); err == nil {
+			return nil, fmt.Errorf("%s: %w (%s; delete it first)", to.ID(), ErrExists, d)
+		}
+	}
+	return &to, nil
+}
+
+// Move re-registers a under newName, moving its registry and state
+// directories. The account is unregistered while it moves, so a running
+// daemon sees the old account disappear and the new one appear, never a
+// half-moved one. On failure everything is put back.
+func Move(a *Account, newName string) (*Account, error) {
+	to, err := MoveTarget(a, newName)
+	if err != nil {
+		return nil, err
+	}
+	meta := filepath.Join(a.Dir(), "account.json")
+	if err := os.Remove(meta); err != nil {
+		return nil, err
+	}
+	var undo []func()
+	rollback := func(err error) (*Account, error) {
+		for i := len(undo) - 1; i >= 0; i-- {
+			undo[i]()
+		}
+		if serr := a.Save(); serr != nil {
+			return nil, fmt.Errorf("%w (and restoring %s failed: %v)", err, a.ID(), serr)
+		}
+		return nil, err
+	}
+	move := func(from, dst string) error {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return err
+		}
+		if err := os.Rename(from, dst); err != nil {
+			return err
+		}
+		undo = append(undo, func() { os.Rename(dst, from) })
+		return nil
+	}
+	if _, err := os.Stat(a.StateDir()); err == nil {
+		if err := move(a.StateDir(), to.StateDir()); err != nil {
+			return rollback(err)
+		}
+	}
+	if err := move(a.Dir(), to.Dir()); err != nil {
+		return rollback(err)
+	}
+	if err := to.Save(); err != nil {
+		os.Remove(filepath.Join(to.Dir(), "account.json"))
+		return rollback(err)
+	}
+	return to, nil
 }
 
 // WriteFileAtomic writes via a temporary file and rename.

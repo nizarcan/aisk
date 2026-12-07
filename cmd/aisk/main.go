@@ -36,6 +36,7 @@ Usage:
   aisk ping <account> [--force]
   aisk pause <account> | aisk resume <account>
   aisk remove <account> [--purge]
+  aisk rename <account> <new-name>
   aisk doctor [account...]
   aisk run [--http [-p PORT] [--host ADDR] [--live-usage]]
   aisk version
@@ -127,6 +128,8 @@ func run(ctx context.Context, args []string) error {
 		return a.pause(rest, false)
 	case "remove", "rm":
 		return a.remove(rest)
+	case "rename", "mv":
+		return a.rename(rest)
 	case "doctor":
 		return a.doctor(ctx, rest)
 	case "run", "daemon":

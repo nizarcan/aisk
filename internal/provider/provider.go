@@ -101,6 +101,17 @@ type Provider interface {
 	LoginInfo(a *account.Account) (*LoginInfo, error)
 }
 
+// LoginMover is implemented by providers that keep part of a managed
+// login outside the account directory, keyed on that directory's path (the
+// macOS Keychain). The directory itself is moved by aisk.
+type LoginMover interface {
+	// CopyLogin copies that part of from's login to to; copied is false
+	// when there was nothing to copy.
+	CopyLogin(from, to *account.Account) (copied bool, err error)
+	// DropLogin deletes it (after a rename, or a purge).
+	DropLogin(a *account.Account) error
+}
+
 var registry = map[string]Provider{}
 
 // Register adds a provider; called from adapter init functions.

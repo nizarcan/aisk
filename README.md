@@ -29,7 +29,8 @@ darwin/arm64) from the releases page, or build from source with
 ## Accounts
 
 An account is `provider:name`, for example `claude:work`. aisk never copies or
-writes provider credentials. Each account either:
+writes provider credentials (except to carry a managed login along on
+`aisk rename`). Each account either:
 
 - has a **managed** login of its own, in a directory aisk owns, made with the
   provider's normal login flow; or
@@ -44,8 +45,14 @@ aisk login -p opencode-go -n alt             # separate OpenCode login + usage t
 aisk login -p codex -n personal --adopt      # reuse ~/.codex
 aisk login -p codex -n work -- --device-auth # separate login; args after -- go to `codex login`
 aisk accounts
+aisk rename claude:work job                  # now claude:job; login, state and pause kept
 aisk remove claude:work [--purge]
 ```
+
+`aisk rename` keeps the provider. On macOS, Claude Code keeps a managed
+login in the Keychain under a name derived from the account's directory, so
+renaming a managed `claude` account moves that Keychain item along (and
+`remove --purge` deletes it); adopted logins are never touched.
 
 How managed logins are isolated:
 

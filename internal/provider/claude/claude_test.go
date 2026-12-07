@@ -18,21 +18,47 @@ import (
 	"github.com/nizarcan/aisk/internal/provider"
 )
 
-// stubKeychain replaces the Keychain with the given items (service ->
-// secret) for the test, recording the account each lookup used.
-func stubKeychain(t *testing.T, items map[string]string) *[]string {
-	t.Helper()
-	var accts []string
-	old := keychainRead
-	keychainRead = func(service, acct string) ([]byte, error) {
-		accts = append(accts, acct)
-		if s, ok := items[service]; ok {
-			return []byte(s), nil
-		}
-		return nil, errNoKeychainItem
+// fakeKeychain is an in-memory Keychain (service -> secret) that records
+// the account each call used.
+type fakeKeychain struct {
+	items map[string]string
+	accts []string
+}
+
+func (f *fakeKeychain) Read(service, acct string) ([]byte, error) {
+	f.accts = append(f.accts, acct)
+	if s, ok := f.items[service]; ok {
+		return []byte(s), nil
 	}
-	t.Cleanup(func() { keychainRead = old })
-	return &accts
+	return nil, errNoKeychainItem
+}
+
+func (f *fakeKeychain) Write(service, acct string, secret []byte) error {
+	f.accts = append(f.accts, acct)
+	f.items[service] = string(secret)
+	return nil
+}
+
+func (f *fakeKeychain) Delete(service, acct string) error {
+	f.accts = append(f.accts, acct)
+	if _, ok := f.items[service]; !ok {
+		return errNoKeychainItem
+	}
+	delete(f.items, service)
+	return nil
+}
+
+// stubKeychain replaces the Keychain with the given items for the test.
+func stubKeychain(t *testing.T, items map[string]string) *fakeKeychain {
+	t.Helper()
+	if items == nil {
+		items = map[string]string{}
+	}
+	f := &fakeKeychain{items: items}
+	old := kc
+	kc = f
+	t.Cleanup(func() { kc = old })
+	return f
 }
 
 func newAccount(t *testing.T, expires time.Time) *account.Account {
@@ -184,7 +210,7 @@ func TestCredentialsFromKeychain(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No .credentials.json: the Keychain alone must be enough.
-	accts := stubKeychain(t, map[string]string{
+	f := stubKeychain(t, map[string]string{
 		keychainServiceFor(a): `{"claudeAiOauth":{"accessToken":"kc","subscriptionType":"max"}}`,
 	})
 	info, err := adapter{}.LoginInfo(a)
@@ -194,8 +220,53 @@ func TestCredentialsFromKeychain(t *testing.T) {
 	if info.Plan != "max" {
 		t.Fatalf("info %+v", info)
 	}
-	if len(*accts) != 1 || (*accts)[0] != "someone" {
-		t.Fatalf("keychain accounts %v", *accts)
+	if len(f.accts) != 1 || f.accts[0] != "someone" {
+		t.Fatalf("keychain accounts %v", f.accts)
+	}
+}
+
+func TestCopyAndDropLogin(t *testing.T) {
+	t.Setenv("AISK_HOME", t.TempDir())
+	from := &account.Account{Provider: "claude", Name: "old"}
+	to := &account.Account{Provider: "claude", Name: "new"}
+	secret := `{"claudeAiOauth":{"accessToken":"kc"}}`
+	f := stubKeychain(t, map[string]string{keychainServiceFor(from): secret})
+
+	copied, err := adapter{}.CopyLogin(from, to)
+	if err != nil || !copied {
+		t.Fatalf("copied=%v err=%v", copied, err)
+	}
+	if f.items[keychainServiceFor(to)] != secret {
+		t.Fatalf("new item %q", f.items[keychainServiceFor(to)])
+	}
+	if err := (adapter{}).DropLogin(from); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.items[keychainServiceFor(from)]; ok {
+		t.Fatal("old item kept")
+	}
+	// Dropping a missing item is fine; nothing to copy is not an error.
+	if err := (adapter{}).DropLogin(from); err != nil {
+		t.Fatal(err)
+	}
+	if copied, err := (adapter{}).CopyLogin(from, to); err != nil || copied {
+		t.Fatalf("copied=%v err=%v", copied, err)
+	}
+}
+
+func TestAdoptedLoginIsNeverMoved(t *testing.T) {
+	t.Setenv("AISK_HOME", t.TempDir())
+	from := &account.Account{Provider: "claude", Name: "old", Adopted: true}
+	to := &account.Account{Provider: "claude", Name: "new", Adopted: true}
+	f := stubKeychain(t, map[string]string{keychainService: "x"})
+	if copied, err := (adapter{}).CopyLogin(from, to); err != nil || copied {
+		t.Fatalf("copied=%v err=%v", copied, err)
+	}
+	if err := (adapter{}).DropLogin(from); err != nil {
+		t.Fatal(err)
+	}
+	if f.items[keychainService] != "x" || len(f.accts) != 0 {
+		t.Fatalf("adopted Keychain item touched: %v %v", f.items, f.accts)
 	}
 }
 
@@ -217,9 +288,9 @@ func TestCredentialsMissingEverywhere(t *testing.T) {
 
 func TestCredentialsFallBackToFileWithoutKeychain(t *testing.T) {
 	a := newAccount(t, time.Now().Add(time.Hour))
-	old := keychainRead
-	keychainRead = nil // Linux and other systems without a Keychain
-	t.Cleanup(func() { keychainRead = old })
+	old := kc
+	kc = nil // Linux and other systems without a Keychain
+	t.Cleanup(func() { kc = old })
 	if _, err := readCredentials(a); err != nil {
 		t.Fatal(err)
 	}

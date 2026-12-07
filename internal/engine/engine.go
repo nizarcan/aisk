@@ -246,6 +246,13 @@ func earliest(a, b time.Time) time.Time {
 // to wait before the next one. force pings regardless of the window (manual
 // `aisk ping --force`).
 func (e *Engine) Step(ctx context.Context, a *account.Account, p provider.Provider, force bool) (time.Duration, *state.State, error) {
+	// A renamed or removed account is left alone (and its old state
+	// directory is not recreated) until the daemon's rescan drops it. The
+	// check repeats under the lock, which a rename holds while it moves.
+	gone := fmt.Errorf("%w: %s was renamed or removed", account.ErrNotFound, a.ID())
+	if !a.Registered() {
+		return time.Minute, nil, gone
+	}
 	e.setBusy(a.ID(), true)
 	defer e.setBusy(a.ID(), false)
 	lock, err := state.LockAccount(a)
@@ -253,6 +260,9 @@ func (e *Engine) Step(ctx context.Context, a *account.Account, p provider.Provid
 		return time.Minute, nil, err
 	}
 	defer lock.Unlock()
+	if !a.Registered() {
+		return time.Minute, nil, gone
+	}
 	st, err := state.Load(a)
 	if err != nil {
 		return time.Minute, nil, err

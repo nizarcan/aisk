@@ -462,10 +462,76 @@ func (a *app) remove(args []string) error {
 		return err
 	}
 	if *purge {
+		if p, err := provider.Get(acct.Provider); err == nil {
+			if m, ok := p.(provider.LoginMover); ok {
+				if err := m.DropLogin(acct); err != nil {
+					fmt.Fprintf(a.stderr, "aisk: %s: %v\n", acct.ID(), err)
+				}
+			}
+		}
 		fmt.Fprintf(a.stdout, "%s removed; its managed login, secrets and state were deleted\n", acct.ID())
 	} else {
 		fmt.Fprintf(a.stdout, "%s removed (login and state kept in %s; use --purge to delete)\n", acct.ID(), acct.Dir())
 	}
+	return nil
+}
+
+// rename moves an account to a new name within its provider, keeping its
+// login, secrets, state and pause flag.
+func (a *app) rename(args []string) error {
+	if len(args) != 2 {
+		return usagef("rename needs an account and a new name (aisk rename claude:old new)")
+	}
+	acct, err := account.Get(args[0])
+	if err != nil {
+		return err
+	}
+	newName := args[1]
+	if p, n, ok := strings.Cut(newName, ":"); ok {
+		if p != acct.Provider {
+			return fmt.Errorf("rename keeps the provider: %s cannot become %s", acct.ID(), newName)
+		}
+		newName = n
+	}
+	p, err := provider.Get(acct.Provider)
+	if err != nil {
+		return err
+	}
+
+	// Wait for a running check or ping to finish; the lock moves with the
+	// state directory.
+	lock, err := state.LockAccount(acct)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock()
+
+	// Check the new name before copying anything, so a leftover login
+	// under that name is never overwritten.
+	target, err := account.MoveTarget(acct, newName)
+	if err != nil {
+		return err
+	}
+	mover, _ := p.(provider.LoginMover)
+	copied := false
+	if mover != nil {
+		if copied, err = mover.CopyLogin(acct, target); err != nil {
+			return fmt.Errorf("moving the login: %w", err)
+		}
+	}
+	moved, err := account.Move(acct, newName)
+	if err != nil {
+		if copied {
+			mover.DropLogin(target)
+		}
+		return err
+	}
+	if copied {
+		if err := mover.DropLogin(acct); err != nil {
+			fmt.Fprintf(a.stderr, "aisk: removing the old login of %s: %v\n", acct.ID(), err)
+		}
+	}
+	fmt.Fprintf(a.stdout, "%s renamed to %s\n", acct.ID(), moved.ID())
 	return nil
 }
 

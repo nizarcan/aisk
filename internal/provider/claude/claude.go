@@ -5,7 +5,8 @@
 // the Claude Code CLI (`claude -p`) with no tools, MCP servers, settings, or
 // session persistence, so they never show up in history; the CLI refreshes
 // the token as it runs. The login is read from where Claude Code keeps it
-// (the Keychain on macOS, .credentials.json elsewhere); aisk never writes it.
+// (the Keychain on macOS, .credentials.json elsewhere). aisk writes it only
+// to carry a managed Keychain login along on rename.
 package claude
 
 import (
@@ -96,9 +97,9 @@ type credentials struct {
 // Keychain on macOS, falling back to <config dir>/.credentials.json.
 func readCredentials(a *account.Account) (*credentials, error) {
 	var kcErr error
-	if keychainRead != nil {
+	if kc != nil {
 		service := keychainServiceFor(a)
-		raw, err := keychainRead(service, keychainAccount())
+		raw, err := kc.Read(service, keychainAccount())
 		if err == nil {
 			c, perr := parseCredentials(raw)
 			if perr == nil {

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"time"
@@ -97,9 +98,12 @@ func (e *Engine) loop(ctx context.Context, a *account.Account, p provider.Provid
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
+		switch {
+		case errors.Is(err, account.ErrNotFound):
+			log.Debug("account unregistered; waiting for the rescan to stop it")
+		case err != nil:
 			log.Error("cycle failed", "err", err)
-		} else {
+		default:
 			log.Info("next check", "in", d.Round(time.Second).String(), "at", time.Now().Add(d).UTC().Format(time.RFC3339), "state", Describe(st))
 		}
 		paused := state.Paused(a)
