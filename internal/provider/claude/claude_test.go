@@ -2,12 +2,15 @@ package claude
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,9 +18,27 @@ import (
 	"github.com/nizarcan/aisk/internal/provider"
 )
 
+// stubKeychain replaces the Keychain with the given items (service ->
+// secret) for the test, recording the account each lookup used.
+func stubKeychain(t *testing.T, items map[string]string) *[]string {
+	t.Helper()
+	var accts []string
+	old := keychainRead
+	keychainRead = func(service, acct string) ([]byte, error) {
+		accts = append(accts, acct)
+		if s, ok := items[service]; ok {
+			return []byte(s), nil
+		}
+		return nil, errNoKeychainItem
+	}
+	t.Cleanup(func() { keychainRead = old })
+	return &accts
+}
+
 func newAccount(t *testing.T, expires time.Time) *account.Account {
 	t.Helper()
 	t.Setenv("AISK_HOME", t.TempDir())
+	stubKeychain(t, nil)
 	a := &account.Account{Provider: "claude", Name: "test"}
 	if err := a.Save(); err != nil {
 		t.Fatal(err)
@@ -133,5 +154,73 @@ func TestLoginInfo(t *testing.T) {
 	}
 	if info.Plan != "team" || !info.LoginExpiresAt.Equal(refresh) || info.TokenExpiresAt.UnixMilli() != 1796541547171 {
 		t.Fatalf("info %+v", info)
+	}
+}
+
+func TestKeychainServiceName(t *testing.T) {
+	t.Setenv("AISK_HOME", t.TempDir())
+	a := &account.Account{Provider: "claude", Name: "work"}
+	sum := sha256.Sum256([]byte(a.HomeDir()))
+	if got, want := keychainServiceFor(a), "Claude Code-credentials-"+hex.EncodeToString(sum[:])[:8]; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// The default ~/.claude login has no CLAUDE_CONFIG_DIR and no suffix.
+	adopted := &account.Account{Provider: "claude", Name: "me", Adopted: true}
+	if got := keychainServiceFor(adopted); got != "Claude Code-credentials" {
+		t.Fatalf("adopted default: got %q", got)
+	}
+	custom := &account.Account{Provider: "claude", Name: "x", Adopted: true, ConfigDir: "/opt/claude"}
+	sum = sha256.Sum256([]byte("/opt/claude"))
+	if got, want := keychainServiceFor(custom), "Claude Code-credentials-"+hex.EncodeToString(sum[:])[:8]; got != want {
+		t.Fatalf("adopted custom: got %q, want %q", got, want)
+	}
+}
+
+func TestCredentialsFromKeychain(t *testing.T) {
+	t.Setenv("AISK_HOME", t.TempDir())
+	t.Setenv("USER", "someone")
+	a := &account.Account{Provider: "claude", Name: "work"}
+	if err := a.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// No .credentials.json: the Keychain alone must be enough.
+	accts := stubKeychain(t, map[string]string{
+		keychainServiceFor(a): `{"claudeAiOauth":{"accessToken":"kc","subscriptionType":"max"}}`,
+	})
+	info, err := adapter{}.LoginInfo(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Plan != "max" {
+		t.Fatalf("info %+v", info)
+	}
+	if len(*accts) != 1 || (*accts)[0] != "someone" {
+		t.Fatalf("keychain accounts %v", *accts)
+	}
+}
+
+func TestCredentialsMissingEverywhere(t *testing.T) {
+	t.Setenv("AISK_HOME", t.TempDir())
+	a := &account.Account{Provider: "claude", Name: "work"}
+	if err := a.Save(); err != nil {
+		t.Fatal(err)
+	}
+	stubKeychain(t, nil)
+	_, err := readCredentials(a)
+	if !errors.Is(err, provider.ErrNotLoggedIn) {
+		t.Fatalf("got %v", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, keychainServiceFor(a)) || !strings.Contains(msg, ".credentials.json") {
+		t.Fatalf("error should name both sources: %v", err)
+	}
+}
+
+func TestCredentialsFallBackToFileWithoutKeychain(t *testing.T) {
+	a := newAccount(t, time.Now().Add(time.Hour))
+	old := keychainRead
+	keychainRead = nil // Linux and other systems without a Keychain
+	t.Cleanup(func() { keychainRead = old })
+	if _, err := readCredentials(a); err != nil {
+		t.Fatal(err)
 	}
 }

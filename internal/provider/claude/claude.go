@@ -4,7 +4,8 @@
 // authenticated with the login's access token (read-only). Pings run through
 // the Claude Code CLI (`claude -p`) with no tools, MCP servers, settings, or
 // session persistence, so they never show up in history; the CLI refreshes
-// the token as it runs. aisk never writes the credentials file.
+// the token as it runs. The login is read from where Claude Code keeps it
+// (the Keychain on macOS, .credentials.json elsewhere); aisk never writes it.
 package claude
 
 import (
@@ -91,18 +92,45 @@ type credentials struct {
 	} `json:"claudeAiOauth"`
 }
 
+// readCredentials reads the login the way Claude Code stores it: the
+// Keychain on macOS, falling back to <config dir>/.credentials.json.
 func readCredentials(a *account.Account) (*credentials, error) {
+	var kcErr error
+	if keychainRead != nil {
+		service := keychainServiceFor(a)
+		raw, err := keychainRead(service, keychainAccount())
+		if err == nil {
+			c, perr := parseCredentials(raw)
+			if perr == nil {
+				return c, nil
+			}
+			err = perr
+		}
+		kcErr = fmt.Errorf("Keychain %q: %v", service, err)
+	}
 	path := filepath.Join(configDir(a), ".credentials.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %v", provider.ErrNotLoggedIn, path, errors.Unwrap(err))
+		err = errors.Unwrap(err)
+	} else {
+		var c *credentials
+		if c, err = parseCredentials(raw); err == nil {
+			return c, nil
+		}
 	}
+	if kcErr != nil {
+		return nil, fmt.Errorf("%w: %v; %s: %v", provider.ErrNotLoggedIn, kcErr, path, err)
+	}
+	return nil, fmt.Errorf("%w: %s: %v", provider.ErrNotLoggedIn, path, err)
+}
+
+func parseCredentials(raw []byte) (*credentials, error) {
 	var c credentials
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, fmt.Errorf("%w: %s: %v", provider.ErrNotLoggedIn, path, err)
+		return nil, err
 	}
 	if c.OAuth.AccessToken == "" {
-		return nil, fmt.Errorf("%w: no OAuth login in %s", provider.ErrNotLoggedIn, path)
+		return nil, errors.New("no OAuth login")
 	}
 	return &c, nil
 }
