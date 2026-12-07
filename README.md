@@ -1,4 +1,4 @@
-# aisk — AI subscription keepalive
+# aisk: AI subscription keepalive
 
 AI coding subscriptions meter usage in rolling **5-hour session windows**. A
 window starts with your first request after the previous one ended, so an idle
