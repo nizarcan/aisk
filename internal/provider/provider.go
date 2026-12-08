@@ -23,7 +23,8 @@ import (
 
 var (
 	// ErrAuthExpired: the access token is stale and only the provider CLI
-	// can refresh it (running a ping does). Routine, not a failure.
+	// can refresh it (a Refresher's RefreshToken, or a ping). Routine, not a
+	// failure.
 	ErrAuthExpired = errors.New("access token expired")
 	// ErrNotLoggedIn: there is no usable login at all.
 	ErrNotLoggedIn = errors.New("not logged in")

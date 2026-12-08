@@ -61,11 +61,13 @@ func (f *fakeProv) Probe(ctx context.Context, a *account.Account) (*window.Usage
 }
 
 type fixture struct {
-	srv   *Server
-	eng   *engine.Engine
-	prov  *fakeProv
-	clock *time.Time
-	mu    sync.Mutex
+	srv  *Server
+	eng  *engine.Engine
+	prov *fakeProv
+	// override, when set, is served instead of prov.
+	override provider.Provider
+	clock    *time.Time
+	mu       sync.Mutex
 }
 
 func newFixture(t *testing.T, live bool, minInterval time.Duration, ids ...string) *fixture {
@@ -84,7 +86,12 @@ func newFixture(t *testing.T, live bool, minInterval time.Duration, ids ...strin
 	fx.srv = New(context.Background(), Options{
 		Engine: fx.eng, Version: "test", LiveUsage: live, MinInterval: minInterval, ProbeTimeout: time.Second, Now: now,
 		Accounts: func() ([]*account.Account, error) { return accts, nil },
-		Provider: func(string) (provider.Provider, error) { return fx.prov, nil },
+		Provider: func(string) (provider.Provider, error) {
+			if fx.override != nil {
+				return fx.override, nil
+			}
+			return fx.prov, nil
+		},
 	})
 	return fx
 }
@@ -181,6 +188,34 @@ func TestUsageAllPartialAndFailure(t *testing.T) {
 	}
 	if code := fx.get(t, "/usage/fake:nope", nil); code != http.StatusNotFound {
 		t.Fatalf("unknown: %d", code)
+	}
+}
+
+// renewing is a provider whose CLI renews an expired token on request.
+type renewing struct {
+	*fakeProv
+	renewed atomic.Bool
+}
+
+func (r *renewing) Probe(ctx context.Context, a *account.Account) (*window.Usage, error) {
+	if !r.renewed.Load() {
+		r.probes.Add(1)
+		return nil, provider.ErrAuthExpired
+	}
+	return r.fakeProv.Probe(ctx, a)
+}
+
+func (r *renewing) RefreshToken(context.Context, *account.Account) error {
+	r.renewed.Store(true)
+	return nil
+}
+
+func TestLiveReadRenewsExpiredToken(t *testing.T) {
+	fx := newFixture(t, true, 0, "fake:a")
+	fx.override = &renewing{fakeProv: fx.prov}
+	var out liveAccount
+	if code := fx.get(t, "/usage/fake:a", &out); code != http.StatusOK || !out.OK || out.TokenExpired || len(out.Windows) == 0 {
+		t.Fatalf("code=%d out=%+v", code, out)
 	}
 }
 

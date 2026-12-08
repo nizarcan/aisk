@@ -4,9 +4,10 @@
 // authenticated with the login's access token (read-only). Pings run through
 // the Claude Code CLI (`claude -p`) with no tools, MCP servers, settings, or
 // session persistence, so they never show up in history; the CLI refreshes
-// the token as it runs. The login is read from where Claude Code keeps it
-// (the Keychain on macOS, .credentials.json elsewhere). aisk writes it only
-// to carry a managed Keychain login along on rename.
+// the token as it runs. An expired token is renewed without a ping through
+// `claude auth status` (RefreshToken). The login is read from where Claude
+// Code keeps it (the Keychain on macOS, .credentials.json elsewhere). aisk
+// writes it only to carry a managed Keychain login along on rename.
 package claude
 
 import (
@@ -17,7 +18,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nizarcan/aisk/internal/account"
@@ -30,6 +33,10 @@ const (
 	defaultUsageURL = "https://api.anthropic.com/api/oauth/usage"
 	pingTimeout     = 3 * time.Minute
 	tokenSkew       = time.Minute
+	refreshTimeout  = time.Minute
+	// refreshRetry holds off renewal attempts after one failed, so frequent
+	// live reads do not start the CLI on every request.
+	refreshRetry = 5 * time.Minute
 )
 
 type adapter struct{}
@@ -161,18 +168,87 @@ func (adapter) LoginInfo(a *account.Account) (*provider.LoginInfo, error) {
 	return info, nil
 }
 
+// fresh reports whether the access token is usable for at least tokenSkew.
+func (c *credentials) fresh() bool {
+	return c.OAuth.ExpiresAt <= 0 || time.Now().Add(tokenSkew).Before(msTime(c.OAuth.ExpiresAt))
+}
+
 func token(a *account.Account) (string, error) {
 	c, err := readCredentials(a)
 	if err != nil {
 		return "", err
 	}
-	if c.OAuth.ExpiresAt > 0 {
-		exp := time.UnixMilli(int64(c.OAuth.ExpiresAt))
-		if !time.Now().Add(tokenSkew).Before(exp) {
-			return "", provider.ErrAuthExpired
-		}
+	if !c.fresh() {
+		return "", provider.ErrAuthExpired
 	}
 	return c.OAuth.AccessToken, nil
+}
+
+// refresher serializes token renewals of one config directory and holds
+// off retries after a failure.
+type refresher struct {
+	mu       sync.Mutex
+	failedAt time.Time
+	lastErr  error
+}
+
+var refreshers sync.Map // config dir -> *refresher
+
+// RefreshToken has Claude Code renew an expired access token by running
+// `claude auth status`, which makes no model call. Claude Code renews the
+// token on start-up only when non-essential traffic is allowed, so the
+// switch the pings set is dropped here. Success means expiresAt moved.
+func (p adapter) RefreshToken(ctx context.Context, a *account.Account) error {
+	v, _ := refreshers.LoadOrStore(configDir(a), &refresher{})
+	r := v.(*refresher)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	before, err := readCredentials(a)
+	if err != nil {
+		return err
+	}
+	if before.fresh() {
+		return nil // renewed meanwhile (or rejected despite its expiry: nothing to renew)
+	}
+	if !r.failedAt.IsZero() && time.Since(r.failedAt) < refreshRetry {
+		return fmt.Errorf("%w (retrying after %s)", r.lastErr, r.failedAt.Add(refreshRetry).UTC().Format(time.TimeOnly))
+	}
+	if err := p.runRefresh(ctx, a); err != nil {
+		r.failedAt, r.lastErr = time.Now(), err
+		return err
+	}
+	r.failedAt, r.lastErr = time.Time{}, nil
+	return nil
+}
+
+func (p adapter) runRefresh(ctx context.Context, a *account.Account) error {
+	cli, err := provider.FindCLI(a, p.ID(), "claude")
+	if err != nil {
+		return err
+	}
+	env := provider.Env(cli, append(envFor(a), "DISABLE_AUTOUPDATER=1")...)
+	env = slices.DeleteFunc(env, func(kv string) bool {
+		return strings.HasPrefix(kv, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
+	})
+	// Not cancelled with the caller (a live read's timeout, say): killing the
+	// CLI mid-renewal could lose the rotated refresh token.
+	res, err := provider.Run(context.WithoutCancel(ctx), refreshTimeout, os.TempDir(), env, cli, "auth", "status", "--json")
+	if err != nil {
+		return fmt.Errorf("claude auth status: %w", err)
+	}
+	after, err := readCredentials(a)
+	if err != nil {
+		return err
+	}
+	if after.fresh() {
+		return nil
+	}
+	detail := fmt.Sprintf("claude auth status (exit %d) left the token expired since %s",
+		res.ExitCode, msTime(after.OAuth.ExpiresAt).UTC().Format(time.RFC3339))
+	if out := provider.Clean(res.Stderr); out != "" {
+		detail += ": " + provider.Tail(out, 200)
+	}
+	return errors.New(detail)
 }
 
 type usageWindow struct {
@@ -346,10 +422,13 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 	}
 	detail := fmt.Sprintf("%s (%s)", configDir(a), c.OAuth.SubscriptionType)
 	checks = append(checks, provider.Check{Name: "login", OK: true, Detail: detail})
-	u, err := p.Probe(ctx, a)
+	u, refreshed, err := provider.ProbeFresh(ctx, p, a)
+	if refreshed {
+		checks = append(checks, provider.Check{Name: "token", OK: true, Detail: "access token was expired; renewed it"})
+	}
 	switch {
 	case errors.Is(err, provider.ErrAuthExpired):
-		checks = append(checks, provider.Check{Name: "usage", OK: true, Detail: "access token expired; the next ping refreshes it"})
+		checks = append(checks, provider.Check{Name: "usage", OK: true, Detail: provider.ExpiredDetail(err)})
 	case err != nil:
 		checks = append(checks, provider.Check{Name: "usage", Detail: err.Error()})
 	default:

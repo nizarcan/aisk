@@ -260,7 +260,7 @@ func (a *app) status(ctx context.Context, args []string) error {
 				defer wg.Done()
 				pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 				defer cancel()
-				results[i].usage, results[i].err = p.Probe(pctx, acct)
+				results[i].usage, _, results[i].err = provider.ProbeFresh(pctx, p, acct)
 			}()
 		}
 		wg.Wait()
@@ -290,7 +290,7 @@ func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
 	switch {
 	case noProbe:
 	case errors.Is(pr.err, provider.ErrAuthExpired):
-		fmt.Fprintf(tw, "  usage\taccess token expired; the next ping refreshes it\n")
+		fmt.Fprintf(tw, "  usage\t%s\n", provider.ExpiredDetail(pr.err))
 	case pr.err != nil:
 		fmt.Fprintf(tw, "  usage\tFAILED: %v\n", pr.err)
 	default:

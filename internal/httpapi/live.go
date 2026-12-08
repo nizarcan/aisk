@@ -65,7 +65,7 @@ func (l *liveReader) read(ctx context.Context, a *account.Account, p provider.Pr
 		go func() {
 			start := l.now()
 			pctx, cancel := context.WithTimeout(l.base, l.timeout)
-			u, perr := p.Probe(pctx, a)
+			u, _, perr := provider.ProbeFresh(pctx, p, a)
 			cancel()
 			end := l.now()
 			f.res = liveResult{usage: u, err: perr, at: end, took: end.Sub(start)}
@@ -124,7 +124,7 @@ func (s *Server) liveOne(ctx context.Context, a *account.Account) liveAccount {
 	out.Error = res.err.Error()
 	if errors.Is(res.err, provider.ErrAuthExpired) {
 		out.TokenExpired = true
-		out.Error = "access token expired; the provider CLI renews it on its next run (aisk's next ping)"
+		out.Error = provider.ExpiredDetail(res.err)
 	}
 	if s.opts.Engine != nil {
 		if sn, ok := s.opts.Engine.Snapshot(a.ID()); ok && sn.Usage != nil {

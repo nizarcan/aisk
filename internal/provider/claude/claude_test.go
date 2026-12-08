@@ -161,6 +161,81 @@ func TestPingError(t *testing.T) {
 	}
 }
 
+// fakeAuthCLI writes a claude CLI that counts its runs in a file and, when
+// renew is set, rewrites the credentials like Claude Code does on start-up.
+func fakeAuthCLI(t *testing.T, a *account.Account, renew bool) (count func() int) {
+	t.Helper()
+	dir := t.TempDir()
+	bin, runs := filepath.Join(dir, "claude"), filepath.Join(dir, "runs")
+	creds := `{"claudeAiOauth":{"accessToken":"new","expiresAt":` + strconv.FormatInt(time.Now().Add(8*time.Hour).UnixMilli(), 10) + `}}`
+	script := `#!/bin/sh
+echo x >> '` + runs + `'
+[ "$1 $2" = "auth status" ] || exit 4
+[ -z "$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" ] || exit 5
+`
+	if renew {
+		script += `printf '%s' '` + creds + `' > "$CLAUDE_CONFIG_DIR/.credentials.json"` + "\n"
+	}
+	script += `echo '{"loggedIn":true}'` + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.CLI = bin
+	return func() int {
+		raw, _ := os.ReadFile(runs)
+		return len(raw) / 2
+	}
+}
+
+func TestProbeFreshRenewsExpiredToken(t *testing.T) {
+	a := newAccount(t, time.Now().Add(-time.Hour))
+	t.Setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1") // must not reach the CLI
+	runs := fakeAuthCLI(t, a, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer new" {
+			w.WriteHeader(401)
+			return
+		}
+		w.Write([]byte(sample))
+	}))
+	defer srv.Close()
+	t.Setenv("AISK_CLAUDE_USAGE_URL", srv.URL)
+
+	u, refreshed, err := provider.ProbeFresh(context.Background(), adapter{}, a)
+	if err != nil || !refreshed || u.Session.UsedPercent != 34.8 {
+		t.Fatalf("u=%v refreshed=%v err=%v", u, refreshed, err)
+	}
+	// Fresh now: no further CLI runs.
+	if _, refreshed, err := provider.ProbeFresh(context.Background(), adapter{}, a); err != nil || refreshed || runs() != 1 {
+		t.Fatalf("refreshed=%v err=%v runs=%d", refreshed, err, runs())
+	}
+}
+
+func TestRefreshFailureHoldsOff(t *testing.T) {
+	a := newAccount(t, time.Now().Add(-time.Hour))
+	runs := fakeAuthCLI(t, a, false)
+	_, _, err := provider.ProbeFresh(context.Background(), adapter{}, a)
+	var re *provider.RefreshError
+	if !errors.As(err, &re) || !errors.Is(err, provider.ErrAuthExpired) {
+		t.Fatalf("got %v", err)
+	}
+	if _, _, err := provider.ProbeFresh(context.Background(), adapter{}, a); !errors.As(err, &re) || runs() != 1 {
+		t.Fatalf("second attempt should not run the CLI: err=%v runs=%d", err, runs())
+	}
+}
+
+func TestRefreshSkipsUnexpiredToken(t *testing.T) {
+	// A 401 with a token that has not expired: the CLI would not renew it.
+	a := newAccount(t, time.Now().Add(time.Hour))
+	runs := fakeAuthCLI(t, a, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
+	defer srv.Close()
+	t.Setenv("AISK_CLAUDE_USAGE_URL", srv.URL)
+	if _, _, err := provider.ProbeFresh(context.Background(), adapter{}, a); !errors.Is(err, provider.ErrAuthExpired) || runs() != 0 {
+		t.Fatalf("err=%v runs=%d", err, runs())
+	}
+}
+
 func TestConfirmAt(t *testing.T) {
 	ping := time.Date(2026, 12, 5, 14, 1, 0, 0, time.UTC)
 	if got := (adapter{}).ConfirmAt(ping); !got.Equal(time.Date(2026, 12, 5, 15, 5, 0, 0, time.UTC)) {

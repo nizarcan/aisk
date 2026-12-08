@@ -457,7 +457,7 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 	u, err := p.Probe(ctx, a)
 	switch {
 	case errors.Is(err, provider.ErrAuthExpired):
-		checks = append(checks, provider.Check{Name: "usage", OK: true, Detail: "access token expired; the next ping refreshes it"})
+		checks = append(checks, provider.Check{Name: "usage", OK: true, Detail: provider.ExpiredDetail(err)})
 	case err != nil:
 		checks = append(checks, provider.Check{Name: "usage", Detail: err.Error()})
 	default:

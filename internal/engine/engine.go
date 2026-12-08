@@ -296,9 +296,12 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		return pausedRetry
 	}
 
-	u, perr := p.Probe(ctx, a)
+	u, refreshed, perr := provider.ProbeFresh(ctx, p, a)
 	now = e.now()
 	var dec window.Decision
+	if refreshed {
+		log.Info("access token was expired; renewed it")
+	}
 
 	switch {
 	case perr == nil:
@@ -311,10 +314,16 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		dec = e.judge(st, u.Session, now, params, log)
 
 	case errors.Is(perr, provider.ErrAuthExpired):
-		// Routine: the CLI refreshes the token when it runs. Trust the last
-		// known window until its end, then ping (which refreshes the token).
+		// Routine: the CLI could not renew the token without a ping (or the
+		// provider has no way to). Trust the last known window until its
+		// end, then ping (which renews the token).
+		msg := provider.ExpiredDetail(perr)
+		var re *provider.RefreshError
+		if errors.As(perr, &re) && st.ProbeError != msg {
+			log.Warn("could not renew the expired access token; waiting for the next ping", "err", re.Err)
+		}
 		st.ProbeKnown, st.ProbeOK, st.AuthNeedRefresh = true, true, true
-		st.ProbeError = "access token expired; the next ping refreshes it"
+		st.ProbeError = msg
 		if !st.WindowResetsAt.IsZero() && now.Before(st.WindowResetsAt.Add(params.Grace)) {
 			dec = window.Decision{Reason: window.ReasonActive, ResetsAt: st.WindowResetsAt, NextAt: st.WindowResetsAt.Add(params.Grace)}
 		} else {

@@ -148,8 +148,11 @@ Guardrails:
 - at most `max_pings_per_window` (default 3) unconfirmed pings per 5 hours;
 - no ping while the provider reports the limit as reached;
 - exponential backoff on failures (usage checks 2 min → 30 min, pings 5 min → 60 min);
-- an expired Claude or Codex access token is routine: aisk trusts the last
-  known window until it ends, then pings, which makes the CLI refresh the token.
+- an expired Claude or Codex access token is routine. For Claude, aisk has
+  Claude Code renew it with `claude auth status` (no model call, no quota;
+  aisk itself never writes the credentials file) and reads again. Otherwise,
+  or if that fails, aisk trusts the last known window until it ends, then
+  pings, which makes the CLI refresh the token.
 
 ## Configuration
 
@@ -184,10 +187,10 @@ Live usage details:
 - Concurrent requests for an account share one read. A read younger than
   `[http] min_interval` (default 10s, `0s` = read on every request) is served
   again, marked `"cached": true`. Every entry carries `fetched_at`.
-- A failed read reports `error` (and `token_expired` for an expired access
-  token, which only the provider CLI renews, on aisk's next ping), plus the
-  daemon's `last_known` report. `/usage` returns 502 only when every read
-  failed.
+- An expired Claude access token is renewed during the read (see above).
+  A failed read reports `error` (and `token_expired` for an access token
+  that could not be renewed; aisk's next ping renews it), plus the daemon's
+  `last_known` report. `/usage` returns 502 only when every read failed.
 - Live reads update what `/status` and `/metrics` show, never the keepalive
   decisions.
 - The usage endpoints are undocumented; a dashboard polling every few

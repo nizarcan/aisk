@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,7 +83,7 @@ func setup(t *testing.T) (*Engine, *account.Account, *time.Time) {
 	return e, a, &clock
 }
 
-func step(t *testing.T, e *Engine, a *account.Account, f *fake, clock *time.Time) (time.Duration, *state.State) {
+func step(t *testing.T, e *Engine, a *account.Account, f provider.Provider, clock *time.Time) (time.Duration, *state.State) {
 	t.Helper()
 	d, st, err := e.Step(context.Background(), a, f, false)
 	if err != nil {
@@ -195,6 +196,53 @@ func TestAuthExpired(t *testing.T) {
 	step(t, e, a, f, clock)
 	if f.pings != 1 {
 		t.Fatalf("expected a ping after the boundary, pings=%d", f.pings)
+	}
+}
+
+// refreshing is a fake whose CLI can renew an expired token without a ping.
+type refreshing struct {
+	*fake
+	expired   bool
+	renews    bool
+	refreshes int
+}
+
+func (r *refreshing) Probe(ctx context.Context, a *account.Account) (*window.Usage, error) {
+	if r.expired {
+		r.probes++
+		return nil, provider.ErrAuthExpired
+	}
+	return r.fake.Probe(ctx, a)
+}
+
+func (r *refreshing) RefreshToken(context.Context, *account.Account) error {
+	r.refreshes++
+	if !r.renews {
+		return errors.New("still expired")
+	}
+	r.expired = false
+	return nil
+}
+
+func TestAuthExpiredRenewsWithoutPing(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &refreshing{fake: &fake{t: t, clock: clock, resets: clock.Add(2 * time.Hour), used: 40}, expired: true, renews: true}
+	d, st := step(t, e, a, f, clock)
+	if f.refreshes != 1 || f.pings != 0 || st.AuthNeedRefresh || st.Usage == nil || d != 2*time.Hour+time.Minute {
+		t.Fatalf("refreshes=%d pings=%d needRefresh=%v usage=%v d=%s", f.refreshes, f.pings, st.AuthNeedRefresh, st.Usage, d)
+	}
+}
+
+func TestAuthExpiredRenewalFails(t *testing.T) {
+	e, a, clock := setup(t)
+	f := &refreshing{fake: &fake{t: t, clock: clock, anchors: true}, expired: true}
+	if err := state.Save(a, &state.State{WindowResetsAt: clock.Add(time.Hour), WindowConfirmed: true}); err != nil {
+		t.Fatal(err)
+	}
+	d, st := step(t, e, a, f, clock)
+	if f.refreshes != 1 || f.pings != 0 || !st.ProbeOK || !st.AuthNeedRefresh || d != time.Hour+time.Minute ||
+		!strings.Contains(st.ProbeError, "still expired") {
+		t.Fatalf("refreshes=%d pings=%d st=%+v d=%s", f.refreshes, f.pings, st, d)
 	}
 }
 
