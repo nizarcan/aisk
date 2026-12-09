@@ -18,6 +18,8 @@ type liveResult struct {
 	err   error
 	at    time.Time // when the read finished
 	took  time.Duration
+	// refreshed: the read renewed an expired access token first.
+	refreshed bool
 }
 
 // flight is one read of one account; concurrent requests share it.
@@ -65,14 +67,16 @@ func (l *liveReader) read(ctx context.Context, a *account.Account, p provider.Pr
 		go func() {
 			start := l.now()
 			pctx, cancel := context.WithTimeout(l.base, l.timeout)
-			u, _, perr := provider.ProbeFresh(pctx, p, a)
+			u, refreshed, perr := provider.ProbeFresh(pctx, p, a)
 			cancel()
 			end := l.now()
-			f.res = liveResult{usage: u, err: perr, at: end, took: end.Sub(start)}
-			close(f.done)
+			f.res = liveResult{usage: u, err: perr, at: end, took: end.Sub(start), refreshed: refreshed}
+			// Observe before releasing the waiters, so what a read did
+			// (logs, /status) is in place when its response is sent.
 			if l.observe != nil {
 				l.observe(id, f.res)
 			}
+			close(f.done)
 		}()
 	}
 	l.mu.Unlock()

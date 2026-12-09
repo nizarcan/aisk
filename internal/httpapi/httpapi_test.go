@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -66,6 +68,7 @@ type fixture struct {
 	prov *fakeProv
 	// override, when set, is served instead of prov.
 	override provider.Provider
+	logs     syncBuffer
 	clock    *time.Time
 	mu       sync.Mutex
 }
@@ -84,7 +87,7 @@ func newFixture(t *testing.T, live bool, minInterval time.Duration, ids ...strin
 		accts = append(accts, a)
 	}
 	fx.srv = New(context.Background(), Options{
-		Engine: fx.eng, Version: "test", LiveUsage: live, MinInterval: minInterval, ProbeTimeout: time.Second, Now: now,
+		Engine: fx.eng, Version: "test", Logger: slog.New(slog.NewTextHandler(&fx.logs, nil)), LiveUsage: live, MinInterval: minInterval, ProbeTimeout: time.Second, Now: now,
 		Accounts: func() ([]*account.Account, error) { return accts, nil },
 		Provider: func(string) (provider.Provider, error) {
 			if fx.override != nil {
@@ -95,6 +98,18 @@ func newFixture(t *testing.T, live bool, minInterval time.Duration, ids ...strin
 	})
 	return fx
 }
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
 
 func (fx *fixture) advance(d time.Duration) {
 	fx.mu.Lock()
@@ -216,6 +231,9 @@ func TestLiveReadRenewsExpiredToken(t *testing.T) {
 	var out liveAccount
 	if code := fx.get(t, "/usage/fake:a", &out); code != http.StatusOK || !out.OK || out.TokenExpired || len(out.Windows) == 0 {
 		t.Fatalf("code=%d out=%+v", code, out)
+	}
+	if logs := fx.logs.String(); !strings.Contains(logs, "renewed it") || !strings.Contains(logs, "account=fake:a") {
+		t.Fatalf("renewal not logged: %q", logs)
 	}
 }
 

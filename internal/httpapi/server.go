@@ -66,6 +66,9 @@ func New(ctx context.Context, opts Options) *Server {
 		base: ctx, now: opts.Now, minInterval: opts.MinInterval, timeout: opts.ProbeTimeout,
 		flights: map[string]*flight{},
 		observe: func(id string, r liveResult) {
+			if r.refreshed {
+				opts.Logger.Info("access token was expired; renewed it", "account", id, "via", "live read")
+			}
 			if r.err == nil && opts.Engine != nil {
 				opts.Engine.ObserveUsage(id, r.usage, r.at)
 			}
