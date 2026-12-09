@@ -170,7 +170,7 @@ func fakeAuthCLI(t *testing.T, a *account.Account, renew bool) (count func() int
 	creds := `{"claudeAiOauth":{"accessToken":"new","expiresAt":` + strconv.FormatInt(time.Now().Add(8*time.Hour).UnixMilli(), 10) + `}}`
 	script := `#!/bin/sh
 echo x >> '` + runs + `'
-[ "$1 $2" = "auth status" ] || exit 4
+[ "$1 $2 $3" = "auth status --text" ] || exit 4 # --json does not renew
 [ -z "$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" ] || exit 5
 `
 	if renew {

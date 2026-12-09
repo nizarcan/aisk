@@ -5,7 +5,7 @@
 // the Claude Code CLI (`claude -p`) with no tools, MCP servers, settings, or
 // session persistence, so they never show up in history; the CLI refreshes
 // the token as it runs. An expired token is renewed without a ping through
-// `claude auth status` (RefreshToken). The login is read from where Claude
+// `claude auth status --text` (RefreshToken). The login is read from where Claude
 // Code keeps it (the Keychain on macOS, .credentials.json elsewhere). aisk
 // writes it only to carry a managed Keychain login along on rename.
 package claude
@@ -195,9 +195,11 @@ type refresher struct {
 var refreshers sync.Map // config dir -> *refresher
 
 // RefreshToken has Claude Code renew an expired access token by running
-// `claude auth status`, which makes no model call. Claude Code renews the
-// token on start-up only when non-essential traffic is allowed, so the
-// switch the pings set is dropped here. Success means expiresAt moved.
+// `claude auth status --text`, which makes no model call. The text report
+// fetches the account profile, so Claude Code renews the token first;
+// `--json` only reads local state and leaves it expired. The non-essential
+// traffic switch the pings set is dropped too, in case it suppresses the
+// fetch. Success means expiresAt moved.
 func (p adapter) RefreshToken(ctx context.Context, a *account.Account) error {
 	v, _ := refreshers.LoadOrStore(configDir(a), &refresher{})
 	r := v.(*refresher)
@@ -232,7 +234,7 @@ func (p adapter) runRefresh(ctx context.Context, a *account.Account) error {
 	})
 	// Not cancelled with the caller (a live read's timeout, say): killing the
 	// CLI mid-renewal could lose the rotated refresh token.
-	res, err := provider.Run(context.WithoutCancel(ctx), refreshTimeout, os.TempDir(), env, cli, "auth", "status", "--json")
+	res, err := provider.Run(context.WithoutCancel(ctx), refreshTimeout, os.TempDir(), env, cli, "auth", "status", "--text")
 	if err != nil {
 		return fmt.Errorf("claude auth status: %w", err)
 	}

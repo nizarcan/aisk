@@ -149,7 +149,7 @@ Guardrails:
 - no ping while the provider reports the limit as reached;
 - exponential backoff on failures (usage checks 2 min → 30 min, pings 5 min → 60 min);
 - an expired Claude or Codex access token is routine. For Claude, aisk has
-  Claude Code renew it with `claude auth status` (no model call, no quota;
+  Claude Code renew it with `claude auth status --text` (no model call, no quota;
   aisk itself never writes the credentials file) and reads again. Otherwise,
   or if that fails, aisk trusts the last known window until it ends, then
   pings, which makes the CLI refresh the token.
