@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/fsutil"
 	"github.com/nizarcan/aisk/internal/provider"
 	"github.com/nizarcan/aisk/internal/window"
 )
@@ -301,7 +302,7 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 	if err := os.MkdirAll(a.SecretsDir(), 0o700); err != nil {
 		return err
 	}
-	return account.WriteFileAtomic(tokenFile(a), []byte(tok+"\n"), 0o600)
+	return fsutil.WriteFileAtomic(tokenFile(a), []byte(tok+"\n"), 0o600)
 }
 
 func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Check {

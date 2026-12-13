@@ -48,7 +48,10 @@ func (e *Engine) Run(ctx context.Context) error {
 				log.Error("skipping account", "account", id, "err", err)
 				continue
 			}
-			if st, err := state.Load(a); err == nil {
+			if st, err := state.Load(a); err == nil || errors.Is(err, state.ErrCorrupt) {
+				if err != nil {
+					log.Warn("corrupt state file backed up; starting fresh", "account", id, "err", err)
+				}
 				e.Record(a, p, st)
 			}
 			e.setStarted(id)

@@ -264,7 +264,9 @@ func (e *Engine) Step(ctx context.Context, a *account.Account, p provider.Provid
 		return time.Minute, nil, gone
 	}
 	st, err := state.Load(a)
-	if err != nil {
+	if errors.Is(err, state.ErrCorrupt) {
+		e.opts.Logger.Warn("corrupt state file backed up; starting fresh", "account", a.ID(), "err", err)
+	} else if err != nil {
 		return time.Minute, nil, err
 	}
 	d := e.step(ctx, a, p, st, force)

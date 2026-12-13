@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/fsutil"
 	"github.com/nizarcan/aisk/internal/paths"
 	"github.com/nizarcan/aisk/internal/provider"
 )
@@ -127,7 +128,7 @@ func fetchCatalog(ctx context.Context, dest string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 		return err
 	}
-	return account.WriteFileAtomic(dest, body, 0o600)
+	return fsutil.WriteFileAtomicNoSync(dest, body, 0o600)
 }
 
 // availableModels lists the opencode-go models the account's OpenCode offers.

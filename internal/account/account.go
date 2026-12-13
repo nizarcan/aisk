@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nizarcan/aisk/internal/fsutil"
 	"github.com/nizarcan/aisk/internal/paths"
 )
 
@@ -158,7 +159,7 @@ func (a *Account) Save() error {
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(filepath.Join(a.Dir(), "account.json"), append(raw, '\n'), 0o600)
+	return fsutil.WriteFileAtomic(filepath.Join(a.Dir(), "account.json"), append(raw, '\n'), 0o600)
 }
 
 // Remove unregisters the account. With purge, the managed login, secrets,
@@ -250,25 +251,4 @@ func Move(a *Account, newName string) (*Account, error) {
 		return rollback(err)
 	}
 	return to, nil
-}
-
-// WriteFileAtomic writes via a temporary file and rename.
-func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }

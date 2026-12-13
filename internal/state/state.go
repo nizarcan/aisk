@@ -5,14 +5,22 @@ package state
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/fsutil"
 	"github.com/nizarcan/aisk/internal/window"
 )
+
+// ErrCorrupt reports a state file that could not be parsed as JSON. Load still
+// returns a usable empty State alongside an error wrapping ErrCorrupt so
+// callers can log it and continue without wedging the account.
+var ErrCorrupt = errors.New("corrupt state file")
 
 // Pending is a ping whose window has not been confirmed yet.
 type Pending struct {
@@ -68,9 +76,12 @@ func Paused(a *account.Account) bool {
 	return err == nil
 }
 
-// Load reads the account state; a missing file is an empty state.
+// Load reads the account state; a missing file is an empty state. A corrupt
+// file is backed up to state.json.corrupt and Load returns an empty State
+// alongside an error wrapping ErrCorrupt.
 func Load(a *account.Account) (*State, error) {
-	raw, err := os.ReadFile(file(a))
+	path := file(a)
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return &State{}, nil
 	}
@@ -79,8 +90,9 @@ func Load(a *account.Account) (*State, error) {
 	}
 	var s State
 	if err := json.Unmarshal(raw, &s); err != nil {
-		// A corrupt state file must not wedge the account; start over.
-		return &State{}, nil
+		// Preserve the corrupt file for inspection without wedging the account.
+		_ = os.Rename(path, path+".corrupt")
+		return &State{}, fmt.Errorf("%w (%s): %v", ErrCorrupt, path, err)
 	}
 	return &s, nil
 }
@@ -94,7 +106,7 @@ func Save(a *account.Account, s *State) error {
 	if err != nil {
 		return err
 	}
-	return account.WriteFileAtomic(file(a), append(raw, '\n'), 0o600)
+	return fsutil.WriteFileAtomic(file(a), append(raw, '\n'), 0o600)
 }
 
 // ModTime is the state file's modification time (zero if missing).
@@ -119,13 +131,20 @@ func LockFile(path string, wait bool) (*Lock, error) {
 	if err != nil {
 		return nil, err
 	}
-	how := syscall.LOCK_EX
+	how := unix.LOCK_EX
 	if !wait {
-		how |= syscall.LOCK_NB
+		how |= unix.LOCK_NB
 	}
-	if err := syscall.Flock(int(f.Fd()), how); err != nil {
-		f.Close()
-		return nil, err
+	for {
+		err := unix.Flock(int(f.Fd()), how)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		break
 	}
 	return &Lock{f: f}, nil
 }
@@ -138,7 +157,8 @@ func LockAccount(a *account.Account) (*Lock, error) {
 // Unlock releases the lock.
 func (l *Lock) Unlock() {
 	if l != nil && l.f != nil {
-		syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
+		_ = unix.Flock(int(l.f.Fd()), unix.LOCK_UN)
 		l.f.Close()
+		l.f = nil
 	}
 }

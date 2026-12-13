@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nizarcan/aisk/internal/account"
 	"github.com/nizarcan/aisk/internal/engine"
+	"github.com/nizarcan/aisk/internal/fsutil"
 	"github.com/nizarcan/aisk/internal/window"
 )
 
@@ -163,5 +163,5 @@ func WriteTextfile(path, text string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return account.WriteFileAtomic(path, []byte(text), 0o644)
+	return fsutil.WriteFileAtomicNoSync(path, []byte(text), 0o644)
 }
