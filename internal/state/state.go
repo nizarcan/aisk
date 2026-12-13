@@ -22,6 +22,19 @@ import (
 // callers can log it and continue without wedging the account.
 var ErrCorrupt = errors.New("corrupt state file")
 
+// Engine state reasons stored in State.Reason.
+const (
+	ReasonPaused            = "paused"
+	ReasonConfirming        = "confirming"
+	ReasonBudgetExhausted   = "ping budget exhausted"
+	ReasonProbeFailing      = "usage check failing"
+	ReasonPingFailing       = "ping failing"
+	ReasonNoWindowAfterPing = "no window after ping"
+	ReasonTokenExpired      = "token-expired"
+	ReasonUnconfirmed       = "unconfirmed"
+	ReasonForced            = "forced"
+)
+
 // Pending is a ping whose window has not been confirmed yet.
 type Pending struct {
 	PingAt   time.Time `json:"ping_at"`
@@ -63,6 +76,32 @@ type State struct {
 
 	NextCheck time.Time `json:"next_check,omitzero"`
 	Reason    string    `json:"reason,omitempty"`
+}
+
+// Clone returns a deep copy of s safe for concurrent readers.
+func (s State) Clone() State {
+	if s.PingCostUSD != nil {
+		v := *s.PingCostUSD
+		s.PingCostUSD = &v
+	}
+	if s.WindowUsedPercent != nil {
+		v := *s.WindowUsedPercent
+		s.WindowUsedPercent = &v
+	}
+	if s.Pending != nil {
+		p := *s.Pending
+		s.Pending = &p
+	}
+	s.Usage = s.Usage.Clone()
+	return s
+}
+
+// BudgetExhausted reports whether the ping budget currently blocks pings.
+func (s State) BudgetExhausted(now time.Time, maxPings int, windowLen time.Duration) bool {
+	if maxPings > 0 && !s.BudgetStart.IsZero() && windowLen > 0 {
+		return s.PingsInBudget >= maxPings && now.Sub(s.BudgetStart) < windowLen
+	}
+	return s.Reason == ReasonBudgetExhausted
 }
 
 func file(a *account.Account) string { return filepath.Join(a.StateDir(), "state.json") }

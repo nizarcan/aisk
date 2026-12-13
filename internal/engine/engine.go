@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -37,9 +38,21 @@ type Options struct {
 	Logger *slog.Logger
 	// OnUpdate is called after an account snapshot changes (exporters).
 	OnUpdate func()
+	// OnForget is called after an account snapshot is removed (e.g. to evict
+	// live-read caches).
+	OnForget func(id string)
 	// PostPingDelay spaces the re-reads of the usage endpoint after a ping,
 	// which can take a moment to show the new window (default 3s).
 	PostPingDelay time.Duration
+	// MaxJitter adds up to [0, MaxJitter) to scheduled window-boundary sleeps
+	// so aligned accounts do not stampede providers simultaneously.
+	MaxJitter time.Duration
+	// RescanInterval controls how often Run rescans the account registry
+	// (default 1m).
+	RescanInterval time.Duration
+	// PollSlice controls how often an idle worker checks for out-of-band
+	// state/pause changes (default 30s).
+	PollSlice time.Duration
 }
 
 // Snapshot is the latest known state of one account, for exporters.
@@ -50,6 +63,11 @@ type Snapshot struct {
 	Paused  bool
 	// Login is the login lifetime (nil when it cannot be read).
 	Login *provider.LoginInfo
+	// LoginErr explains why Login is nil ("" when readable).
+	LoginErr string
+	// MaxPings and WindowLength carry the budget parameters for this account.
+	MaxPings     int
+	WindowLength time.Duration
 	// Usage is the newest full usage report, from the engine's own checks
 	// or from live reads (ObserveUsage); nil before the first one.
 	Usage   *window.Usage
@@ -58,6 +76,14 @@ type Snapshot struct {
 	Started time.Time
 	// BusySince is set while a check/ping cycle is running.
 	BusySince time.Time
+}
+
+// StepResult is the outcome of one Step cycle.
+type StepResult struct {
+	Wait    time.Duration
+	State   *state.State
+	Pinged  bool
+	PingErr error
 }
 
 // ScanStatus is the health of the account-registry rescans.
@@ -94,10 +120,26 @@ func New(opts Options) *Engine {
 	if opts.PostPingDelay <= 0 {
 		opts.PostPingDelay = 3 * time.Second
 	}
+	if opts.RescanInterval <= 0 {
+		opts.RescanInterval = rescanInterval
+	}
+	if opts.PollSlice <= 0 {
+		opts.PollSlice = pollSlice
+	}
 	return &Engine{opts: opts, snaps: map[string]Snapshot{}, started: map[string]time.Time{}, busy: map[string]time.Time{}}
 }
 
 func (e *Engine) now() time.Time { return e.opts.Now() }
+
+func cloneSnapshot(s Snapshot) Snapshot {
+	s.State = s.State.Clone()
+	s.Usage = s.Usage.Clone()
+	if s.Login != nil {
+		l := *s.Login
+		s.Login = &l
+	}
+	return s
+}
 
 // Beat records daemon liveness.
 func (e *Engine) Beat() {
@@ -106,25 +148,30 @@ func (e *Engine) Beat() {
 	e.mu.Unlock()
 }
 
-// Snapshots returns the current account snapshots and the last heartbeat.
+// Snapshots returns deep-copied account snapshots and the last heartbeat.
 func (e *Engine) Snapshots() ([]Snapshot, time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	out := make([]Snapshot, 0, len(e.snaps))
 	for id, s := range e.snaps {
+		s = cloneSnapshot(s)
 		s.Started, s.BusySince = e.started[id], e.busy[id]
 		out = append(out, s)
 	}
 	return out, e.heartbeat
 }
 
-// Snapshot returns one account's snapshot.
+// Snapshot returns a deep copy of one account's snapshot.
 func (e *Engine) Snapshot(id string) (Snapshot, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s, ok := e.snaps[id]
+	if !ok {
+		return Snapshot{}, false
+	}
+	s = cloneSnapshot(s)
 	s.Started, s.BusySince = e.started[id], e.busy[id]
-	return s, ok
+	return s, true
 }
 
 // Scan returns the account-registry scan health.
@@ -150,10 +197,27 @@ func (e *Engine) scanned(err error) {
 
 // Record stores a snapshot (also used to seed state before the first step).
 func (e *Engine) Record(a *account.Account, p provider.Provider, st *state.State) {
-	login, _ := p.LoginInfo(a)
+	login, lerr := p.LoginInfo(a)
+	loginErr := ""
+	if lerr != nil {
+		login = nil
+		loginErr = lerr.Error()
+	}
+	paused := state.Paused(a)
+	cloned := st.Clone()
 	e.mu.Lock()
-	s := Snapshot{Account: a, Model: provider.Model(p, a), State: *st, Paused: state.Paused(a), Login: login,
-		Usage: st.Usage, UsageAt: st.UsageAt}
+	s := Snapshot{
+		Account:      a,
+		Model:        provider.Model(p, a),
+		State:        cloned,
+		Paused:       paused,
+		Login:        login,
+		LoginErr:     loginErr,
+		MaxPings:     e.opts.MaxPingsPerWindow,
+		WindowLength: p.Params().Length,
+		Usage:        cloned.Usage,
+		UsageAt:      cloned.UsageAt,
+	}
 	// A live read newer than the engine's own check wins.
 	if old, ok := e.snaps[a.ID()]; ok && old.UsageAt.After(s.UsageAt) {
 		s.Usage, s.UsageAt = old.Usage, old.UsageAt
@@ -168,13 +232,14 @@ func (e *Engine) Record(a *account.Account, p provider.Provider, st *state.State
 // ObserveUsage records a usage report read outside the engine (live HTTP
 // reads). It only updates what is displayed, never the keepalive decisions.
 func (e *Engine) ObserveUsage(id string, u *window.Usage, at time.Time) {
+	cloned := u.Clone()
 	e.mu.Lock()
 	s, ok := e.snaps[id]
 	if !ok || !at.After(s.UsageAt) {
 		e.mu.Unlock()
 		return
 	}
-	s.Usage, s.UsageAt = u, at
+	s.Usage, s.UsageAt = cloned, at
 	e.snaps[id] = s
 	e.mu.Unlock()
 	if e.opts.OnUpdate != nil {
@@ -199,19 +264,57 @@ func (e *Engine) setStarted(id string) {
 }
 
 // RefreshLogins re-reads every account's login lifetime and paused flag
-// (the CLIs rewrite their credentials when they renew tokens).
+// (the CLIs rewrite their credentials when they renew tokens). Blocking I/O
+// (including macOS Keychain subprocesses) runs outside e.mu so HTTP endpoints
+// and workers are never stalled.
 func (e *Engine) RefreshLogins() {
+	type target struct {
+		id   string
+		acct *account.Account
+	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	targets := make([]target, 0, len(e.snaps))
 	for id, s := range e.snaps {
-		p, err := provider.Get(s.Account.Provider)
+		targets = append(targets, target{id: id, acct: s.Account})
+	}
+	e.mu.Unlock()
+
+	type update struct {
+		id       string
+		login    *provider.LoginInfo
+		loginErr string
+		paused   bool
+	}
+	updates := make([]update, 0, len(targets))
+	for _, t := range targets {
+		p, err := provider.Get(t.acct.Provider)
 		if err != nil {
 			continue
 		}
-		s.Login, _ = p.LoginInfo(s.Account)
-		s.Paused = state.Paused(s.Account)
-		e.snaps[id] = s
+		login, lerr := p.LoginInfo(t.acct)
+		loginErr := ""
+		if lerr != nil {
+			login = nil
+			loginErr = lerr.Error()
+		}
+		updates = append(updates, update{
+			id:       t.id,
+			login:    login,
+			loginErr: loginErr,
+			paused:   state.Paused(t.acct),
+		})
 	}
+
+	e.mu.Lock()
+	for _, u := range updates {
+		s, ok := e.snaps[u.id]
+		if !ok {
+			continue
+		}
+		s.Login, s.LoginErr, s.Paused = u.login, u.loginErr, u.paused
+		e.snaps[u.id] = s
+	}
+	e.mu.Unlock()
 }
 
 // Forget drops a removed account's snapshot.
@@ -221,6 +324,9 @@ func (e *Engine) Forget(id string) {
 	delete(e.started, id)
 	delete(e.busy, id)
 	e.mu.Unlock()
+	if e.opts.OnForget != nil {
+		e.opts.OnForget(id)
+	}
 }
 
 func backoff(base, limit time.Duration, failures int) time.Duration {
@@ -233,7 +339,12 @@ func backoff(base, limit time.Duration, failures int) time.Duration {
 
 func clamp(d time.Duration) time.Duration { return min(max(d, minSleep), maxSleep) }
 
-func ptr(f float64) *float64 { return &f }
+func (e *Engine) addJitter(d time.Duration) time.Duration {
+	if e.opts.MaxJitter <= 0 || d <= minSleep {
+		return d
+	}
+	return d + time.Duration(rand.Int64N(int64(e.opts.MaxJitter)))
+}
 
 func earliest(a, b time.Time) time.Time {
 	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
@@ -245,60 +356,91 @@ func earliest(a, b time.Time) time.Time {
 // Step runs one probe/act cycle under the account lock and returns how long
 // to wait before the next one. force pings regardless of the window (manual
 // `aisk ping --force`).
-func (e *Engine) Step(ctx context.Context, a *account.Account, p provider.Provider, force bool) (time.Duration, *state.State, error) {
+func (e *Engine) Step(ctx context.Context, a *account.Account, p provider.Provider, force bool) (*StepResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// A renamed or removed account is left alone (and its old state
 	// directory is not recreated) until the daemon's rescan drops it. The
 	// check repeats under the lock, which a rename holds while it moves.
 	gone := fmt.Errorf("%w: %s was renamed or removed", account.ErrNotFound, a.ID())
 	if !a.Registered() {
-		return time.Minute, nil, gone
+		return nil, gone
 	}
 	e.setBusy(a.ID(), true)
 	defer e.setBusy(a.ID(), false)
 	lock, err := state.LockAccount(a)
 	if err != nil {
-		return time.Minute, nil, err
+		return nil, err
 	}
 	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !a.Registered() {
-		return time.Minute, nil, gone
+		return nil, gone
 	}
 	st, err := state.Load(a)
 	if errors.Is(err, state.ErrCorrupt) {
 		e.opts.Logger.Warn("corrupt state file backed up; starting fresh", "account", a.ID(), "err", err)
 	} else if err != nil {
-		return time.Minute, nil, err
+		return nil, err
 	}
-	d := e.step(ctx, a, p, st, force)
-	d = clamp(d)
+	outcome := e.step(ctx, a, p, st, force)
+	if outcome.canceled {
+		// Context was canceled before any durable action completed: do not
+		// corrupt persisted state or record a ghost snapshot.
+		return nil, ctx.Err()
+	}
+	if !a.Registered() {
+		return nil, gone
+	}
+	d := clamp(outcome.wait)
+	if outcome.jitter {
+		d = clamp(e.addJitter(d))
+	}
 	st.NextCheck = e.now().Add(d)
 	if err := state.Save(a, st); err != nil {
 		e.opts.Logger.Error("state write failed", "account", a.ID(), "err", err)
 	}
-	e.Record(a, p, st)
-	return d, st, nil
+	if ctx.Err() == nil && a.Registered() {
+		e.Record(a, p, st)
+	}
+	return &StepResult{Wait: d, State: st, Pinged: outcome.pinged, PingErr: outcome.pingErr}, nil
 }
 
 // keepUsage stores a successful usage report in the state.
 func keepUsage(st *state.State, u *window.Usage, at time.Time) {
 	if u.Session.HasUsed {
-		st.WindowUsedPercent = ptr(u.Session.UsedPercent)
+		st.WindowUsedPercent = new(u.Session.UsedPercent)
 	}
 	st.Usage, st.UsageAt = u, at
 }
 
-func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provider, st *state.State, force bool) time.Duration {
+type stepOutcome struct {
+	wait     time.Duration
+	jitter   bool
+	pinged   bool
+	pingErr  error
+	canceled bool
+}
+
+func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provider, st *state.State, force bool) stepOutcome {
 	log := e.opts.Logger.With("account", a.ID())
 	params := p.Params()
 	now := e.now()
+	prevReason := st.Reason
 	st.LastCheck = now
 
 	if state.Paused(a) && !force {
-		st.Reason = "paused"
-		return pausedRetry
+		st.Reason = state.ReasonPaused
+		return stepOutcome{wait: pausedRetry}
 	}
 
 	u, refreshed, perr := provider.ProbeFresh(ctx, p, a)
+	if perr != nil && ctx.Err() != nil {
+		return stepOutcome{canceled: true}
+	}
 	now = e.now()
 	var dec window.Decision
 	if refreshed {
@@ -329,7 +471,7 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		if !st.WindowResetsAt.IsZero() && now.Before(st.WindowResetsAt.Add(params.Grace)) {
 			dec = window.Decision{Reason: window.ReasonActive, ResetsAt: st.WindowResetsAt, NextAt: st.WindowResetsAt.Add(params.Grace)}
 		} else {
-			dec = window.Decision{Due: true, Reason: "token-expired", NextAt: now}
+			dec = window.Decision{Due: true, Reason: state.ReasonTokenExpired, NextAt: now}
 		}
 
 	default:
@@ -340,19 +482,19 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		st.ProbeKnown, st.ProbeOK, st.ProbeError = true, false, msg
 		st.ProbeFailures++
 		if !force {
-			st.Reason = "usage check failing"
-			return backoff(2*time.Minute, 30*time.Minute, st.ProbeFailures)
+			st.Reason = state.ReasonProbeFailing
+			return stepOutcome{wait: backoff(2*time.Minute, 30*time.Minute, st.ProbeFailures)}
 		}
-		dec = window.Decision{Due: true, Reason: "forced", NextAt: now}
+		dec = window.Decision{Due: true, Reason: state.ReasonForced, NextAt: now}
 	}
 
-	st.Reason = string(dec.Reason)
 	if !dec.Due && !force {
+		st.Reason = string(dec.Reason)
 		wait := dec.NextAt
 		if st.Pending != nil {
 			wait = earliest(wait, st.Pending.CheckAt)
 		}
-		return wait.Sub(now)
+		return stepOutcome{wait: wait.Sub(now), jitter: st.Pending == nil}
 	}
 	if force && !dec.Due {
 		log.Info("manual ping while a window is running", "resets_at", dec.ResetsAt)
@@ -364,13 +506,14 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		st.BudgetStart, st.PingsInBudget = now, 0
 	}
 	if st.PingsInBudget >= e.opts.MaxPingsPerWindow && !force {
-		if st.Reason != "ping budget exhausted" {
+		if prevReason != state.ReasonBudgetExhausted {
 			log.Error("ping budget exhausted; not pinging until it resets", "pings", st.PingsInBudget, "resets_at", st.BudgetStart.Add(params.Length))
 		}
-		st.Reason = "ping budget exhausted"
-		return min(budgetRetry, st.BudgetStart.Add(params.Length).Sub(now))
+		st.Reason = state.ReasonBudgetExhausted
+		return stepOutcome{wait: min(budgetRetry, st.BudgetStart.Add(params.Length).Sub(now))}
 	}
 
+	st.Reason = string(dec.Reason)
 	return e.ping(ctx, a, p, st, dec, log)
 }
 
@@ -399,7 +542,7 @@ func (e *Engine) judge(st *state.State, w window.Window, now time.Time, params w
 			e.confirm(st, w.ResetsAt, now, "usage recorded", log)
 			return active
 		case now.Before(p.CheckAt) && window.SameEnd(p.ResetsAt, w.ResetsAt):
-			active.Reason = "confirming"
+			active.Reason = state.ReasonConfirming
 			return active
 		case !now.Before(p.CheckAt) && window.SameEnd(p.ResetsAt, w.ResetsAt):
 			e.confirm(st, w.ResetsAt, now, "window end unchanged", log)
@@ -408,7 +551,7 @@ func (e *Engine) judge(st *state.State, w window.Window, now time.Time, params w
 			log.Warn("ping did not anchor a window; the reported end moved",
 				"pinged_resets_at", p.ResetsAt, "now_resets_at", w.ResetsAt)
 			st.Pending, st.WindowConfirmed = nil, false
-			return window.Decision{Due: true, Reason: "unconfirmed", NextAt: now, ResetsAt: w.ResetsAt}
+			return window.Decision{Due: true, Reason: state.ReasonUnconfirmed, NextAt: now, ResetsAt: w.ResetsAt}
 		}
 	}
 
@@ -435,19 +578,22 @@ func (e *Engine) confirm(st *state.State, resets, now time.Time, why string, log
 	st.PingsInBudget, st.BudgetStart = 0, time.Time{}
 }
 
-func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provider, st *state.State, dec window.Decision, log *slog.Logger) time.Duration {
+func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provider, st *state.State, dec window.Decision, log *slog.Logger) stepOutcome {
 	params := p.Params()
 	pingAt := e.now()
 	log.Info("pinging", "reason", dec.Reason, "model", provider.Model(p, a))
 	res, err := p.Ping(ctx, a)
+	if err != nil && ctx.Err() != nil {
+		return stepOutcome{canceled: true}
+	}
 	st.LastPing, st.PingKnown = pingAt, true
 	st.PingsInBudget++
 	if err != nil {
 		st.PingOK, st.PingDetail, st.PingCostUSD = false, err.Error(), nil
 		st.PingFailures++
-		st.Reason = "ping failing"
+		st.Reason = state.ReasonPingFailing
 		log.Error("ping failed", "err", err, "failures", st.PingFailures)
-		return backoff(5*time.Minute, time.Hour, st.PingFailures)
+		return stepOutcome{wait: backoff(5*time.Minute, time.Hour, st.PingFailures), pinged: true, pingErr: err}
 	}
 	st.PingOK, st.PingDetail, st.PingCostUSD = true, res.Reply, res.CostUSD
 	st.LastPingOK, st.PingFailures = pingAt, 0
@@ -463,15 +609,30 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 	// Read the new window back; the endpoint can lag the ping slightly.
 	var u *window.Usage
 	var perr error
+	timer := time.NewTimer(0)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	defer timer.Stop()
 	for attempt := 1; ; attempt++ {
 		u, perr = p.Probe(ctx, a)
+		if ctx.Err() != nil {
+			// The ping already ran; keep it pending so the next startup confirms
+			// it instead of recording a bogus probe failure.
+			st.Pending = &state.Pending{PingAt: pingAt, CheckAt: p.ConfirmAt(pingAt)}
+			st.Reason = state.ReasonConfirming
+			return stepOutcome{wait: minSleep, pinged: true}
+		}
 		if perr != nil || attempt >= postPingProbes || u.Session.ResetsAt.After(pingAt) {
 			break
 		}
+		timer.Reset(e.opts.PostPingDelay)
 		select {
 		case <-ctx.Done():
-			return minSleep
-		case <-time.After(e.opts.PostPingDelay):
+			st.Pending = &state.Pending{PingAt: pingAt, CheckAt: p.ConfirmAt(pingAt)}
+			st.Reason = state.ReasonConfirming
+			return stepOutcome{wait: minSleep, pinged: true}
+		case <-timer.C:
 		}
 	}
 	now := e.now()
@@ -479,7 +640,7 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 		st.ProbeKnown, st.ProbeOK, st.ProbeError = true, false, "after ping: "+perr.Error()
 		st.ProbeFailures++
 		log.Warn("usage check after ping failed", "err", perr)
-		return backoff(2*time.Minute, 30*time.Minute, st.ProbeFailures)
+		return stepOutcome{wait: backoff(2*time.Minute, 30*time.Minute, st.ProbeFailures), pinged: true}
 	}
 	st.ProbeKnown, st.ProbeOK, st.ProbeError = true, true, ""
 	st.LastProbeOK, st.ProbeFailures, st.AuthNeedRefresh = now, 0, false
@@ -489,9 +650,9 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 		// Remember the ping: a window that shows up later is this ping's
 		// window to confirm, not a projection to ping into again.
 		st.Pending = &state.Pending{PingAt: pingAt, CheckAt: p.ConfirmAt(pingAt)}
-		st.Reason = "no window after ping"
+		st.Reason = state.ReasonNoWindowAfterPing
 		log.Warn("ping ok but the usage endpoint reports no running window yet")
-		return noWindowRetry
+		return stepOutcome{wait: noWindowRetry, pinged: true}
 	}
 	st.WindowResetsAt, st.WindowConfirmed = resets, false
 	alreadyRunning := !dec.Due && window.SameEnd(dec.ResetsAt, resets)
@@ -504,12 +665,12 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 		}
 		e.confirm(st, resets, now, why, log)
 		st.Reason = string(window.ReasonActive)
-		return resets.Add(params.Grace).Sub(now)
+		return stepOutcome{wait: resets.Add(params.Grace).Sub(now), jitter: true, pinged: true}
 	}
 	st.Pending = &state.Pending{PingAt: pingAt, ResetsAt: resets, CheckAt: p.ConfirmAt(pingAt)}
-	st.Reason = "confirming"
+	st.Reason = state.ReasonConfirming
 	log.Info("waiting to confirm the new window", "resets_at", resets, "check_at", st.Pending.CheckAt)
-	return earliest(resets.Add(params.Grace), st.Pending.CheckAt).Sub(now)
+	return stepOutcome{wait: earliest(resets.Add(params.Grace), st.Pending.CheckAt).Sub(now), pinged: true}
 }
 
 // Describe is a one-line summary of the state for logs and status.

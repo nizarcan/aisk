@@ -20,7 +20,7 @@ func TestStepLeavesRenamedAccountAlone(t *testing.T) {
 	if _, err := account.Move(a, "renamed"); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := e.Step(context.Background(), a, f, false)
+	_, err := e.Step(context.Background(), a, f, false)
 	if !errors.Is(err, account.ErrNotFound) {
 		t.Fatalf("got %v", err)
 	}

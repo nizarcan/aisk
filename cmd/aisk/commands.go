@@ -407,14 +407,14 @@ func (a *app) ping(ctx context.Context, args []string) error {
 		return err
 	}
 	eng := engine.New(engine.Options{MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow, Logger: newLogger(a.cfg, a.stderr, true)})
-	_, st, err := eng.Step(ctx, acct, p, *force)
+	res, err := eng.Step(ctx, acct, p, *force)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintln(a.stdout)
 	a.printStatus(acct, probeResult{}, true)
-	if st.PingKnown && !st.PingOK && st.LastPing.After(time.Now().Add(-5*time.Minute)) {
-		return errors.New("ping failed")
+	if res.Pinged && res.PingErr != nil {
+		return fmt.Errorf("ping failed: %w", res.PingErr)
 	}
 	return nil
 }

@@ -85,11 +85,11 @@ func setup(t *testing.T) (*Engine, *account.Account, *time.Time) {
 
 func step(t *testing.T, e *Engine, a *account.Account, f provider.Provider, clock *time.Time) (time.Duration, *state.State) {
 	t.Helper()
-	d, st, err := e.Step(context.Background(), a, f, false)
+	res, err := e.Step(context.Background(), a, f, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return d, st
+	return res.Wait, res.State
 }
 
 func TestUnanchoredPingThenConfirm(t *testing.T) {
@@ -359,7 +359,7 @@ func TestUsageKeptAndLiveReadsWin(t *testing.T) {
 	// An engine record with an older report must not overwrite the live one.
 	e.Record(a, f, st)
 	sn, _ := e.Snapshot(a.ID())
-	if sn.Usage != live {
+	if sn.Usage == nil || sn.Usage.Session.UsedPercent != 75 {
 		t.Fatalf("live usage overwritten: %+v", sn.Usage)
 	}
 	if !sn.BusySince.IsZero() {

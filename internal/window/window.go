@@ -4,6 +4,8 @@ package window
 
 import (
 	"fmt"
+	"iter"
+	"slices"
 	"time"
 )
 
@@ -25,6 +27,35 @@ type Window struct {
 type Usage struct {
 	Session Window   `json:"session"`
 	Others  []Window `json:"others,omitempty"`
+}
+
+// All yields the session window followed by any secondary windows without
+// allocating a combined slice.
+func (u *Usage) All() iter.Seq[Window] {
+	return func(yield func(Window) bool) {
+		if u == nil {
+			return
+		}
+		if !yield(u.Session) {
+			return
+		}
+		for _, w := range u.Others {
+			if !yield(w) {
+				return
+			}
+		}
+	}
+}
+
+// Clone returns a deep copy of u (or nil if u is nil).
+func (u *Usage) Clone() *Usage {
+	if u == nil {
+		return nil
+	}
+	return &Usage{
+		Session: u.Session,
+		Others:  slices.Clone(u.Others),
+	}
 }
 
 // Params tune the decision for one provider.
