@@ -55,6 +55,21 @@ type Options struct {
 	PollSlice time.Duration
 }
 
+// Stats holds per-account monotonic counters and recent durations accumulated
+// over the lifetime of this Engine process (for Prometheus metrics).
+type Stats struct {
+	ProbesOK           uint64
+	ProbesError        uint64
+	ProbesTokenExpired uint64
+	RefreshesOK        uint64
+	RefreshesError     uint64
+	PingsOK            uint64
+	PingsError         uint64
+	PingCostUSDTotal   float64
+	LastProbeDuration  time.Duration
+	LastPingDuration   time.Duration
+}
+
 // Snapshot is the latest known state of one account, for exporters.
 type Snapshot struct {
 	Account *account.Account
@@ -68,6 +83,8 @@ type Snapshot struct {
 	// MaxPings and WindowLength carry the budget parameters for this account.
 	MaxPings     int
 	WindowLength time.Duration
+	// Stats holds process-lifetime counters and recent durations.
+	Stats Stats
 	// Usage is the newest full usage report, from the engine's own checks
 	// or from live reads (ObserveUsage); nil before the first one.
 	Usage   *window.Usage
@@ -100,6 +117,7 @@ type Engine struct {
 	opts      Options
 	mu        sync.Mutex
 	snaps     map[string]Snapshot
+	stats     map[string]Stats
 	started   map[string]time.Time
 	busy      map[string]time.Time
 	scan      ScanStatus
@@ -126,10 +144,27 @@ func New(opts Options) *Engine {
 	if opts.PollSlice <= 0 {
 		opts.PollSlice = pollSlice
 	}
-	return &Engine{opts: opts, snaps: map[string]Snapshot{}, started: map[string]time.Time{}, busy: map[string]time.Time{}}
+	return &Engine{
+		opts:    opts,
+		snaps:   map[string]Snapshot{},
+		stats:   map[string]Stats{},
+		started: map[string]time.Time{},
+		busy:    map[string]time.Time{},
+	}
 }
 
 func (e *Engine) now() time.Time { return e.opts.Now() }
+
+// Now returns the engine's current clock reading.
+func (e *Engine) Now() time.Time { return e.opts.Now() }
+
+func (e *Engine) addStats(id string, fn func(*Stats)) {
+	e.mu.Lock()
+	st := e.stats[id]
+	fn(&st)
+	e.stats[id] = st
+	e.mu.Unlock()
+}
 
 func cloneSnapshot(s Snapshot) Snapshot {
 	s.State = s.State.Clone()
@@ -155,6 +190,7 @@ func (e *Engine) Snapshots() ([]Snapshot, time.Time) {
 	out := make([]Snapshot, 0, len(e.snaps))
 	for id, s := range e.snaps {
 		s = cloneSnapshot(s)
+		s.Stats = e.stats[id]
 		s.Started, s.BusySince = e.started[id], e.busy[id]
 		out = append(out, s)
 	}
@@ -170,6 +206,7 @@ func (e *Engine) Snapshot(id string) (Snapshot, bool) {
 		return Snapshot{}, false
 	}
 	s = cloneSnapshot(s)
+	s.Stats = e.stats[id]
 	s.Started, s.BusySince = e.started[id], e.busy[id]
 	return s, true
 }
@@ -321,6 +358,7 @@ func (e *Engine) RefreshLogins() {
 func (e *Engine) Forget(id string) {
 	e.mu.Lock()
 	delete(e.snaps, id)
+	delete(e.stats, id)
 	delete(e.started, id)
 	delete(e.busy, id)
 	e.mu.Unlock()
@@ -437,7 +475,9 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		return stepOutcome{wait: pausedRetry}
 	}
 
+	probeStart := time.Now()
 	u, refreshed, perr := provider.ProbeFresh(ctx, p, a)
+	probeDur := time.Since(probeStart)
 	if perr != nil && ctx.Err() != nil {
 		return stepOutcome{canceled: true}
 	}
@@ -449,6 +489,13 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 
 	switch {
 	case perr == nil:
+		e.addStats(a.ID(), func(s *Stats) {
+			s.ProbesOK++
+			s.LastProbeDuration = probeDur
+			if refreshed {
+				s.RefreshesOK++
+			}
+		})
 		if st.ProbeKnown && !st.ProbeOK {
 			log.Info("usage check recovered")
 		}
@@ -463,7 +510,15 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		// end, then ping (which renews the token).
 		msg := provider.ExpiredDetail(perr)
 		var re *provider.RefreshError
-		if errors.As(perr, &re) && st.ProbeError != msg {
+		refreshFailed := errors.As(perr, &re)
+		e.addStats(a.ID(), func(s *Stats) {
+			s.ProbesTokenExpired++
+			s.LastProbeDuration = probeDur
+			if refreshFailed {
+				s.RefreshesError++
+			}
+		})
+		if refreshFailed && st.ProbeError != msg {
 			log.Warn("could not renew the expired access token; waiting for the next ping", "err", re.Err)
 		}
 		st.ProbeKnown, st.ProbeOK, st.AuthNeedRefresh = true, true, true
@@ -475,6 +530,10 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		}
 
 	default:
+		e.addStats(a.ID(), func(s *Stats) {
+			s.ProbesError++
+			s.LastProbeDuration = probeDur
+		})
 		msg := perr.Error()
 		if !st.ProbeKnown || st.ProbeOK || st.ProbeError != msg {
 			log.Warn("usage check failed", "err", msg)
@@ -581,20 +640,36 @@ func (e *Engine) confirm(st *state.State, resets, now time.Time, why string, log
 func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provider, st *state.State, dec window.Decision, log *slog.Logger) stepOutcome {
 	params := p.Params()
 	pingAt := e.now()
+	pingStart := time.Now()
 	log.Info("pinging", "reason", dec.Reason, "model", provider.Model(p, a))
 	res, err := p.Ping(ctx, a)
+	pingDur := time.Since(pingStart)
 	if err != nil && ctx.Err() != nil {
 		return stepOutcome{canceled: true}
 	}
 	st.LastPing, st.PingKnown = pingAt, true
 	st.PingsInBudget++
 	if err != nil {
+		e.addStats(a.ID(), func(s *Stats) {
+			s.PingsError++
+			s.LastPingDuration = pingDur
+		})
 		st.PingOK, st.PingDetail, st.PingCostUSD = false, err.Error(), nil
 		st.PingFailures++
 		st.Reason = state.ReasonPingFailing
 		log.Error("ping failed", "err", err, "failures", st.PingFailures)
 		return stepOutcome{wait: backoff(5*time.Minute, time.Hour, st.PingFailures), pinged: true, pingErr: err}
 	}
+	if res.Duration > 0 {
+		pingDur = res.Duration
+	}
+	e.addStats(a.ID(), func(s *Stats) {
+		s.PingsOK++
+		s.LastPingDuration = pingDur
+		if res.CostUSD != nil && *res.CostUSD > 0 {
+			s.PingCostUSDTotal += *res.CostUSD
+		}
+	})
 	st.PingOK, st.PingDetail, st.PingCostUSD = true, res.Reply, res.CostUSD
 	st.LastPingOK, st.PingFailures = pingAt, 0
 	attrs := []any{"reply", res.Reply, "took", res.Duration.Round(time.Millisecond).String()}

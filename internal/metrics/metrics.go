@@ -3,32 +3,48 @@
 package metrics
 
 import (
+	"cmp"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nizarcan/aisk/internal/engine"
 	"github.com/nizarcan/aisk/internal/fsutil"
-	"github.com/nizarcan/aisk/internal/window"
+)
+
+const (
+	typeGauge   = "gauge"
+	typeCounter = "counter"
 )
 
 type family struct {
-	name, help string
-	samples    []string
+	name, help, typ string
+	samples         []string
 }
 
 func (f *family) add(labels string, v float64) {
-	f.samples = append(f.samples, fmt.Sprintf("%s{%s} %s", f.name, labels, formatFloat(v)))
+	if labels == "" {
+		f.samples = append(f.samples, f.name+" "+formatFloat(v))
+		return
+	}
+	f.samples = append(f.samples, f.name+"{"+labels+"} "+formatFloat(v))
 }
 
 func formatFloat(v float64) string {
-	if v == float64(int64(v)) && v < 1e15 && v > -1e15 {
-		return fmt.Sprintf("%d", int64(v))
+	switch {
+	case math.IsNaN(v):
+		return "NaN"
+	case math.IsInf(v, 1):
+		return "+Inf"
+	case math.IsInf(v, -1):
+		return "-Inf"
 	}
-	return fmt.Sprintf("%.6f", v)
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 func ts(t time.Time) float64 { return float64(t.UnixMilli()) / 1000 }
@@ -40,107 +56,141 @@ func b2f(b bool) float64 {
 	return 0
 }
 
-func esc(s string) string {
-	return strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(s)
-}
+var labelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 
-// Render produces the exposition text.
+func esc(s string) string { return labelEscaper.Replace(s) }
+
+// Render produces the Prometheus exposition text.
 func Render(e *engine.Engine, version string) string {
 	snaps, heartbeat := e.Snapshots()
-	sort.Slice(snaps, func(i, j int) bool { return snaps[i].Account.ID() < snaps[j].Account.ID() })
+	now := e.Now()
+	slices.SortFunc(snaps, func(a, b engine.Snapshot) int { return cmp.Compare(a.Account.ID(), b.Account.ID()) })
 
-	fams := []*family{
-		{name: "aisk_build_info", help: "aisk build information."},
-		{name: "aisk_heartbeat_timestamp_seconds", help: "Last time the aisk daemon loop was alive."},
-		{name: "aisk_account_info", help: "Registered account (value is always 1)."},
-		{name: "aisk_paused", help: "1 while the account is paused."},
-		{name: "aisk_probe_success", help: "1 if the last usage check worked (an expired token the next ping refreshes counts as working)."},
-		{name: "aisk_last_probe_success_timestamp_seconds", help: "Last successful usage check."},
-		{name: "aisk_ping_success", help: "1 if the last ping succeeded."},
-		{name: "aisk_last_ping_timestamp_seconds", help: "Last ping attempt."},
-		{name: "aisk_last_successful_ping_timestamp_seconds", help: "Last successful ping."},
-		{name: "aisk_window_resets_timestamp_seconds", help: "End of the last running session window seen."},
-		{name: "aisk_window_used_percent", help: "Session window usage when last checked."},
-		{name: "aisk_window_confirmed", help: "1 if the current session window is confirmed as anchored."},
-		{name: "aisk_pings_in_budget", help: "Unconfirmed pings in the current budget period."},
-		{name: "aisk_ping_budget_exhausted", help: "1 while the ping budget blocks further pings."},
-		{name: "aisk_next_check_timestamp_seconds", help: "When the account is checked next."},
-		{name: "aisk_login_expires_timestamp_seconds", help: "When the login ends and a fresh login is needed (only for providers that publish it)."},
-		{name: "aisk_token_expires_timestamp_seconds", help: "When the short-lived access token expires (renewed automatically by the provider CLI)."},
-		{name: "aisk_subscription_active_until_timestamp_seconds", help: "Subscription paid-through date carried by the login, as of its last token renewal."},
-		{name: "aisk_usage_checked_timestamp_seconds", help: "When the usage windows below were last read."},
-		{name: "aisk_usage_used_percent", help: "Usage of each provider window (session, weekly, ...) when last read."},
-		{name: "aisk_usage_resets_timestamp_seconds", help: "When each provider window resets."},
-		{name: "aisk_usage_limited", help: "1 while the provider reports the window's limit as reached."},
-	}
-	byName := map[string]*family{}
-	for _, f := range fams {
-		byName[f.name] = f
-	}
-	byName["aisk_build_info"].add(fmt.Sprintf(`version="%s"`, esc(version)), 1)
+	buildInfo := family{name: "aisk_build_info", typ: typeGauge, help: "aisk build information."}
+	hbFam := family{name: "aisk_heartbeat_timestamp_seconds", typ: typeGauge, help: "Last time the aisk daemon loop was alive."}
+	acctInfo := family{name: "aisk_account_info", typ: typeGauge, help: "Registered account (value is always 1)."}
+	paused := family{name: "aisk_paused", typ: typeGauge, help: "1 while the account is paused."}
+	probeOK := family{name: "aisk_probe_success", typ: typeGauge, help: "1 if the last usage check worked (an expired token the next ping refreshes counts as working)."}
+	lastProbeOK := family{name: "aisk_last_probe_success_timestamp_seconds", typ: typeGauge, help: "Last successful usage check."}
+	pingOK := family{name: "aisk_ping_success", typ: typeGauge, help: "1 if the last ping succeeded."}
+	lastPing := family{name: "aisk_last_ping_timestamp_seconds", typ: typeGauge, help: "Last ping attempt."}
+	lastPingOK := family{name: "aisk_last_successful_ping_timestamp_seconds", typ: typeGauge, help: "Last successful ping."}
+	winResets := family{name: "aisk_window_resets_timestamp_seconds", typ: typeGauge, help: "End of the last running session window seen."}
+	winUsed := family{name: "aisk_window_used_percent", typ: typeGauge, help: "Session window usage when last checked."}
+	winConfirmed := family{name: "aisk_window_confirmed", typ: typeGauge, help: "1 if the current session window is confirmed as anchored."}
+	pingsInBudget := family{name: "aisk_pings_in_budget", typ: typeGauge, help: "Unconfirmed pings in the current budget period."}
+	budgetExhausted := family{name: "aisk_ping_budget_exhausted", typ: typeGauge, help: "1 while the ping budget blocks further pings."}
+	nextCheck := family{name: "aisk_next_check_timestamp_seconds", typ: typeGauge, help: "When the account is checked next."}
+	loginExpires := family{name: "aisk_login_expires_timestamp_seconds", typ: typeGauge, help: "When the login ends and a fresh login is needed (only for providers that publish it)."}
+	tokenExpires := family{name: "aisk_token_expires_timestamp_seconds", typ: typeGauge, help: "When the short-lived access token expires (renewed automatically by the provider CLI)."}
+	subUntil := family{name: "aisk_subscription_active_until_timestamp_seconds", typ: typeGauge, help: "Subscription paid-through date carried by the login, as of its last token renewal."}
+	usageChecked := family{name: "aisk_usage_checked_timestamp_seconds", typ: typeGauge, help: "When the usage windows below were last read."}
+	usageUsed := family{name: "aisk_usage_used_percent", typ: typeGauge, help: "Usage of each provider window (session, weekly, ...) when last read."}
+	usageResets := family{name: "aisk_usage_resets_timestamp_seconds", typ: typeGauge, help: "When each provider window resets."}
+	usageLimited := family{name: "aisk_usage_limited", typ: typeGauge, help: "1 while the provider reports the window's limit as reached."}
+	probesTotal := family{name: "aisk_probes_total", typ: typeCounter, help: "Total usage checks performed by this process, by outcome."}
+	pingsTotal := family{name: "aisk_pings_total", typ: typeCounter, help: "Total keepalive pings performed by this process, by outcome."}
+	refreshesTotal := family{name: "aisk_token_refreshes_total", typ: typeCounter, help: "Total non-ping access token renewals attempted by this process, by outcome."}
+	pingCostTotal := family{name: "aisk_ping_cost_usd_total", typ: typeCounter, help: "Cumulative API-equivalent cost of pings reported by the provider CLI."}
+	lastProbeDur := family{name: "aisk_last_probe_duration_seconds", typ: typeGauge, help: "Duration of the last usage check."}
+	lastPingDur := family{name: "aisk_last_ping_duration_seconds", typ: typeGauge, help: "Duration of the last ping."}
+
+	buildInfo.add(`version="`+esc(version)+`"`, 1)
 	if !heartbeat.IsZero() {
-		byName["aisk_heartbeat_timestamp_seconds"].samples = append(byName["aisk_heartbeat_timestamp_seconds"].samples,
-			"aisk_heartbeat_timestamp_seconds "+formatFloat(ts(heartbeat)))
+		hbFam.add("", ts(heartbeat))
 	}
 
 	for _, s := range snaps {
 		a, st := s.Account, s.State
-		l := fmt.Sprintf(`provider="%s",account="%s"`, esc(a.Provider), esc(a.Name))
+		l := `provider="` + esc(a.Provider) + `",account="` + esc(a.Name) + `"`
 		plan := ""
 		if s.Login != nil {
 			plan = s.Login.Plan
 			if !s.Login.LoginExpiresAt.IsZero() {
-				byName["aisk_login_expires_timestamp_seconds"].add(l, ts(s.Login.LoginExpiresAt))
+				loginExpires.add(l, ts(s.Login.LoginExpiresAt))
 			}
 			if !s.Login.TokenExpiresAt.IsZero() {
-				byName["aisk_token_expires_timestamp_seconds"].add(l, ts(s.Login.TokenExpiresAt))
+				tokenExpires.add(l, ts(s.Login.TokenExpiresAt))
 			}
 			if !s.Login.SubscriptionUntil.IsZero() {
-				byName["aisk_subscription_active_until_timestamp_seconds"].add(l, ts(s.Login.SubscriptionUntil))
+				subUntil.add(l, ts(s.Login.SubscriptionUntil))
 			}
 		}
-		byName["aisk_account_info"].add(fmt.Sprintf(`%s,model="%s",adopted="%t",plan="%s"`, l, esc(s.Model), a.Adopted, esc(plan)), 1)
-		byName["aisk_paused"].add(l, b2f(s.Paused))
+		acctInfo.add(fmt.Sprintf(`%s,model="%s",adopted="%t",plan="%s"`, l, esc(s.Model), a.Adopted, esc(plan)), 1)
+		paused.add(l, b2f(s.Paused))
 		if st.ProbeKnown {
-			byName["aisk_probe_success"].add(l, b2f(st.ProbeOK))
+			probeOK.add(l, b2f(st.ProbeOK))
 		}
 		if !st.LastProbeOK.IsZero() {
-			byName["aisk_last_probe_success_timestamp_seconds"].add(l, ts(st.LastProbeOK))
+			lastProbeOK.add(l, ts(st.LastProbeOK))
 		}
 		if st.PingKnown {
-			byName["aisk_ping_success"].add(l, b2f(st.PingOK))
+			pingOK.add(l, b2f(st.PingOK))
 		}
 		if !st.LastPing.IsZero() {
-			byName["aisk_last_ping_timestamp_seconds"].add(l, ts(st.LastPing))
+			lastPing.add(l, ts(st.LastPing))
 		}
 		if !st.LastPingOK.IsZero() {
-			byName["aisk_last_successful_ping_timestamp_seconds"].add(l, ts(st.LastPingOK))
+			lastPingOK.add(l, ts(st.LastPingOK))
 		}
 		if !st.WindowResetsAt.IsZero() {
-			byName["aisk_window_resets_timestamp_seconds"].add(l, ts(st.WindowResetsAt))
+			winResets.add(l, ts(st.WindowResetsAt))
 		}
 		if st.WindowUsedPercent != nil {
-			byName["aisk_window_used_percent"].add(l, *st.WindowUsedPercent)
+			winUsed.add(l, *st.WindowUsedPercent)
 		}
-		byName["aisk_window_confirmed"].add(l, b2f(st.WindowConfirmed))
-		byName["aisk_pings_in_budget"].add(l, float64(st.PingsInBudget))
-		byName["aisk_ping_budget_exhausted"].add(l, b2f(st.Reason == "ping budget exhausted"))
+		winConfirmed.add(l, b2f(st.WindowConfirmed))
+		pingsInBudget.add(l, float64(st.PingsInBudget))
+		budgetExhausted.add(l, b2f(st.BudgetExhausted(now, s.MaxPings, s.WindowLength)))
 		if !st.NextCheck.IsZero() {
-			byName["aisk_next_check_timestamp_seconds"].add(l, ts(st.NextCheck))
+			nextCheck.add(l, ts(st.NextCheck))
 		}
 		if s.Usage != nil {
-			byName["aisk_usage_checked_timestamp_seconds"].add(l, ts(s.UsageAt))
-			for _, w := range append([]window.Window{s.Usage.Session}, s.Usage.Others...) {
-				wl := fmt.Sprintf(`%s,window="%s"`, l, esc(w.Name))
+			usageChecked.add(l, ts(s.UsageAt))
+			for w := range s.Usage.All() {
+				wl := l + `,window="` + esc(w.Name) + `"`
 				if w.HasUsed {
-					byName["aisk_usage_used_percent"].add(wl, w.UsedPercent)
+					usageUsed.add(wl, w.UsedPercent)
 				}
 				if !w.ResetsAt.IsZero() {
-					byName["aisk_usage_resets_timestamp_seconds"].add(wl, ts(w.ResetsAt))
+					usageResets.add(wl, ts(w.ResetsAt))
 				}
-				byName["aisk_usage_limited"].add(wl, b2f(w.Limited))
+				usageLimited.add(wl, b2f(w.Limited))
 			}
 		}
+
+		if s.Stats.ProbesOK > 0 || s.Stats.ProbesError > 0 || s.Stats.ProbesTokenExpired > 0 {
+			probesTotal.add(l+`,outcome="ok"`, float64(s.Stats.ProbesOK))
+			probesTotal.add(l+`,outcome="error"`, float64(s.Stats.ProbesError))
+			probesTotal.add(l+`,outcome="token_expired"`, float64(s.Stats.ProbesTokenExpired))
+		}
+		if s.Stats.PingsOK > 0 || s.Stats.PingsError > 0 {
+			pingsTotal.add(l+`,outcome="ok"`, float64(s.Stats.PingsOK))
+			pingsTotal.add(l+`,outcome="error"`, float64(s.Stats.PingsError))
+		}
+		if s.Stats.RefreshesOK > 0 || s.Stats.RefreshesError > 0 {
+			refreshesTotal.add(l+`,outcome="ok"`, float64(s.Stats.RefreshesOK))
+			refreshesTotal.add(l+`,outcome="error"`, float64(s.Stats.RefreshesError))
+		}
+		if s.Stats.PingCostUSDTotal > 0 {
+			pingCostTotal.add(l, s.Stats.PingCostUSDTotal)
+		}
+		if s.Stats.LastProbeDuration > 0 {
+			lastProbeDur.add(l, s.Stats.LastProbeDuration.Seconds())
+		}
+		if s.Stats.LastPingDuration > 0 {
+			lastPingDur.add(l, s.Stats.LastPingDuration.Seconds())
+		}
+	}
+
+	fams := []*family{
+		&buildInfo, &hbFam, &acctInfo, &paused,
+		&probeOK, &lastProbeOK, &pingOK, &lastPing, &lastPingOK,
+		&winResets, &winUsed, &winConfirmed, &pingsInBudget, &budgetExhausted, &nextCheck,
+		&loginExpires, &tokenExpires, &subUntil,
+		&usageChecked, &usageUsed, &usageResets, &usageLimited,
+		&probesTotal, &pingsTotal, &refreshesTotal, &pingCostTotal,
+		&lastProbeDur, &lastPingDur,
 	}
 
 	var b strings.Builder
@@ -148,7 +198,7 @@ func Render(e *engine.Engine, version string) string {
 		if len(f.samples) == 0 {
 			continue
 		}
-		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n", f.name, f.help, f.name)
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", f.name, f.help, f.name, f.typ)
 		for _, s := range f.samples {
 			b.WriteString(s)
 			b.WriteByte('\n')
