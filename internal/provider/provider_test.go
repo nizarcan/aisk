@@ -66,6 +66,19 @@ func TestRunKillsProcessGroupOnTimeout(t *testing.T) {
 	}
 }
 
+func TestRunDetachesControllingTerminal(t *testing.T) {
+	t.Parallel()
+	// Opening /dev/tty in a Setsid child must fail immediately (ENXIO), never
+	// stop on SIGTTIN/SIGTTOU when invoked from an interactive terminal.
+	res, err := Run(context.Background(), 5*time.Second, t.TempDir(), nil, "sh", "-c", "exec </dev/tty >/dev/null 2>&1; echo ok")
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.ExitCode == 0 {
+		t.Fatalf("expected /dev/tty open to fail in detached session, got stdout=%q", res.Stdout)
+	}
+}
+
 func TestRunRespectsParentCancel(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())

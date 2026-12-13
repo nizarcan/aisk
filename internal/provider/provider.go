@@ -345,9 +345,10 @@ type RunResult struct {
 	ExitCode       int
 }
 
-// Run executes a command with a timeout in its own process group, capturing
-// bounded stdout and stderr. On timeout or cancellation the entire process
-// group is killed so spawned helper processes are not orphaned.
+// Run executes a command with a timeout in its own session and process group
+// (detached from any controlling terminal so CLIs cannot stop on SIGTTIN/SIGTTOU),
+// capturing bounded stdout and stderr. On timeout or cancellation the entire
+// process group is killed so spawned helper processes are not orphaned.
 func Run(ctx context.Context, timeout time.Duration, dir string, env []string, name string, args ...string) (*RunResult, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -355,7 +356,7 @@ func Run(ctx context.Context, timeout time.Duration, dir string, env []string, n
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.Stdin = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil

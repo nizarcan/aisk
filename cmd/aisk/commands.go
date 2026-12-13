@@ -772,41 +772,49 @@ func (a *app) doctor(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	failed := false
-	var report []doctorAccountJSON
+	report := make([]doctorAccountJSON, len(accts))
+	var wg sync.WaitGroup
 	for i, acct := range accts {
-		var checks []provider.Check
-		p, err := provider.Get(acct.Provider)
-		if err != nil {
-			checks = []provider.Check{{Name: "provider", Detail: err.Error()}}
-		} else {
-			checks = append(p.Doctor(ctx, acct), loginCheck(p, acct))
-		}
-		acctOK := true
-		for _, c := range checks {
-			if !c.OK {
-				acctOK = false
-				failed = true
+		wg.Add(1)
+		go func(i int, acct *account.Account) {
+			defer wg.Done()
+			var checks []provider.Check
+			p, err := provider.Get(acct.Provider)
+			if err != nil {
+				checks = []provider.Check{{Name: "provider", Detail: err.Error()}}
+			} else {
+				checks = append(p.Doctor(ctx, acct), loginCheck(p, acct))
 			}
-		}
-		if *asJSON {
-			report = append(report, doctorAccountJSON{ID: acct.ID(), Mode: mode(acct), OK: acctOK, Checks: checks})
-			continue
-		}
-		if i > 0 {
-			fmt.Fprintln(a.stdout)
-		}
-		fmt.Fprintf(a.stdout, "%s (%s)\n", acct.ID(), mode(acct))
-		for _, c := range checks {
-			printCheck(a, c)
+			acctOK := true
+			for _, c := range checks {
+				if !c.OK {
+					acctOK = false
+				}
+			}
+			report[i] = doctorAccountJSON{ID: acct.ID(), Mode: mode(acct), OK: acctOK, Checks: checks}
+		}(i, acct)
+	}
+	wg.Wait()
+
+	failed := false
+	for _, r := range report {
+		if !r.OK {
+			failed = true
 		}
 	}
 	if *asJSON {
-		if report == nil {
-			report = []doctorAccountJSON{}
-		}
 		if err := a.writeJSON(report); err != nil {
 			return err
+		}
+	} else {
+		for i, r := range report {
+			if i > 0 {
+				fmt.Fprintln(a.stdout)
+			}
+			fmt.Fprintf(a.stdout, "%s (%s)\n", r.ID, r.Mode)
+			for _, c := range r.Checks {
+				printCheck(a, c)
+			}
 		}
 	}
 	if failed {

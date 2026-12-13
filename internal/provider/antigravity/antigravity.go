@@ -247,12 +247,22 @@ func extractJSONObject(s string) []byte {
 	return []byte(clean)
 }
 
+// workDir ensures and returns an empty per-account directory so agy does not
+// treat /tmp (potentially hundreds of unrelated dirs) as a workspace to watch.
+func workDir(a *account.Account) string {
+	d := a.WorkDir()
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		return os.TempDir()
+	}
+	return d
+}
+
 func (p adapter) Probe(ctx context.Context, a *account.Account) (*window.Usage, error) {
 	cli, err := provider.FindCLI(a, p.ID(), "agy")
 	if err != nil {
 		return nil, err
 	}
-	res, err := provider.Run(ctx, probeTimeout, os.TempDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "usage", "--json")
+	res, err := provider.Run(ctx, probeTimeout, workDir(a), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "usage", "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +398,7 @@ func resolveModel(ctx context.Context, a *account.Account, cli, model string, us
 			return c.model, nil
 		}
 	}
-	res, err := provider.Run(ctx, probeTimeout, os.TempDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "models")
+	res, err := provider.Run(ctx, probeTimeout, workDir(a), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "models")
 	if err != nil {
 		return "", fmt.Errorf("resolve model %q: %w", model, err)
 	}
@@ -509,7 +519,7 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 		return err
 	}
 	if a.Adopted {
-		res, err := provider.Run(ctx, probeTimeout, os.TempDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "login", "--status")
+		res, err := provider.Run(ctx, probeTimeout, workDir(a), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "login", "--status")
 		if err != nil {
 			return err
 		}
@@ -539,7 +549,7 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 	}
 	env := provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...)
 
-	lres, lerr := provider.Run(ctx, probeTimeout, os.TempDir(), env, cli, "login", "--status")
+	lres, lerr := provider.Run(ctx, probeTimeout, workDir(a), env, cli, "login", "--status")
 	if lerr != nil || lres.ExitCode != 0 {
 		d := "not signed in"
 		if lerr != nil {
@@ -553,7 +563,25 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 	checks = append(checks, provider.Check{Name: "login", OK: true, Detail: provider.Clean(lres.Stdout)})
 
 	alias := provider.Model(p, a)
-	if resolved, merr := resolveModel(ctx, a, cli, alias, false); merr != nil {
+	var (
+		resolved string
+		merr     error
+		u        *window.Usage
+		uerr     error
+		wg       sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		resolved, merr = resolveModel(ctx, a, cli, alias, false)
+	}()
+	go func() {
+		defer wg.Done()
+		u, uerr = p.Probe(ctx, a)
+	}()
+	wg.Wait()
+
+	if merr != nil {
 		checks = append(checks, provider.Check{Name: "model", Detail: merr.Error()})
 	} else {
 		d := resolved
@@ -562,8 +590,6 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 		}
 		checks = append(checks, provider.Check{Name: "model", OK: true, Detail: d})
 	}
-
-	u, uerr := p.Probe(ctx, a)
 	if uerr != nil {
 		checks = append(checks, provider.Check{Name: "usage", Detail: uerr.Error()})
 	} else {
