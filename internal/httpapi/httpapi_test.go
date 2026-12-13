@@ -277,26 +277,31 @@ func TestAccountHealthOverdue(t *testing.T) {
 	a := &account.Account{Provider: "fake", Name: "a"}
 	sn := engine.Snapshot{Account: a, Login: &provider.LoginInfo{}, Started: now.Add(-time.Hour),
 		State: state.State{NextCheck: now.Add(-5 * time.Minute)}}
-	if l, _ := accountHealth(sn, now); l != healthFailing {
+	if l, _ := accountHealth(sn, now); l != levelFailing {
 		t.Fatalf("overdue: %s", l)
 	}
 	sn.BusySince = now.Add(-time.Minute) // a running ping is not overdue
-	if l, _ := accountHealth(sn, now); l != healthOK {
+	if l, _ := accountHealth(sn, now); l != levelOK {
 		t.Fatalf("busy: %s", l)
 	}
 	sn.BusySince = now.Add(-time.Hour)
-	if l, _ := accountHealth(sn, now); l != healthFailing {
+	if l, _ := accountHealth(sn, now); l != levelFailing {
 		t.Fatalf("stuck: %s", l)
 	}
 	sn.BusySince = time.Time{}
 	sn.Started = now.Add(-time.Minute) // just started: its first check is coming
-	if l, _ := accountHealth(sn, now); l != healthOK {
+	if l, _ := accountHealth(sn, now); l != levelOK {
 		t.Fatalf("starting: %s", l)
 	}
 	sn.State.NextCheck = now.Add(time.Hour)
 	sn.Login.LoginExpiresAt = now.Add(24 * time.Hour)
-	if l, ps := accountHealth(sn, now); l != healthDegraded || len(ps) != 1 {
+	if l, ps := accountHealth(sn, now); l != levelDegraded || len(ps) != 1 {
 		t.Fatalf("login expiring: %s %+v", l, ps)
+	}
+	sn.Login = nil
+	sn.LoginErr = "keychain locked"
+	if l, ps := accountHealth(sn, now); l != levelDegraded || len(ps) != 1 || !strings.Contains(ps[0].Detail, "keychain locked") {
+		t.Fatalf("login error detail missing: %s %+v", l, ps)
 	}
 }
 
@@ -322,5 +327,79 @@ func TestStatusIncludesUsage(t *testing.T) {
 	}
 	if code := fx.get(t, "/status/fake:zz", nil); code != http.StatusNotFound {
 		t.Fatalf("unknown: %d", code)
+	}
+}
+
+func TestAuthTokenAndLoopbackHostGuard(t *testing.T) {
+	t.Parallel()
+	eng := engine.New(engine.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	srv := New(context.Background(), Options{
+		Engine:       eng,
+		Version:      "test",
+		AuthToken:    "secret-tok",
+		LoopbackOnly: true,
+	})
+
+	req := func(path, host, auth string) int {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Host = host
+		if auth != "" {
+			r.Header.Set("Authorization", auth)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		return rec.Code
+	}
+
+	// DNS rebinding Host rejected even with auth.
+	if code := req("/status", "evil.example:9878", "Bearer secret-tok"); code != http.StatusForbidden {
+		t.Fatalf("non-loopback Host: got %d, want 403", code)
+	}
+	// /livez exempt from bearer auth on loopback Host.
+	if code := req("/livez", "127.0.0.1:9878", ""); code != http.StatusOK {
+		t.Fatalf("/livez without auth: got %d, want 200", code)
+	}
+	// /status requires bearer auth.
+	if code := req("/status", "localhost:9878", ""); code != http.StatusUnauthorized {
+		t.Fatalf("/status without auth: got %d, want 401", code)
+	}
+	if code := req("/status", "localhost:9878", "Bearer wrong"); code != http.StatusUnauthorized {
+		t.Fatalf("/status wrong auth: got %d, want 401", code)
+	}
+	if code := req("/status", "[::1]:9878", "Bearer secret-tok"); code != http.StatusOK {
+		t.Fatalf("/status valid auth: got %d, want 200", code)
+	}
+}
+
+func TestIsLoopback(t *testing.T) {
+	t.Parallel()
+	for _, host := range []string{"localhost", "LOCALHOST", "localhost.", "127.0.0.1", "::1", "[::1]"} {
+		if !IsLoopback(host) {
+			t.Errorf("IsLoopback(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"0.0.0.0", "192.168.1.1", "example.com", ""} {
+		if IsLoopback(host) {
+			t.Errorf("IsLoopback(%q) = true, want false", host)
+		}
+	}
+}
+
+func TestLiveErrorsNotCachedAndFlightsEvicted(t *testing.T) {
+	fx := newFixture(t, true, 10*time.Second, "fake:a")
+	fx.prov.err["fake:a"] = errors.New("transient")
+	if code := fx.get(t, "/usage/fake:a", nil); code != http.StatusBadGateway {
+		t.Fatalf("code %d", code)
+	}
+	// Recovery must happen immediately on next request (errors not cached).
+	delete(fx.prov.err, "fake:a")
+	var out liveAccount
+	if code := fx.get(t, "/usage/fake:a", &out); code != http.StatusOK || out.Cached || !out.OK {
+		t.Fatalf("expected uncached recovery, got code=%d out=%+v", code, out)
+	}
+	// Evict removes cached entry so next read is fresh.
+	fx.srv.Evict("fake:a")
+	if code := fx.get(t, "/usage/fake:a", &out); code != http.StatusOK || out.Cached {
+		t.Fatalf("expected fresh read after Evict, got code=%d out=%+v", code, out)
 	}
 }

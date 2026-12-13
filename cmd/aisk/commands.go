@@ -631,7 +631,17 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 			log.Error("metrics textfile write failed", "path", path, "err", err)
 		}
 	}
-	eng = engine.New(engine.Options{MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow, Logger: log, OnUpdate: writeTextfile})
+	var srv *httpapi.Server
+	eng = engine.New(engine.Options{
+		MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow,
+		Logger:            log,
+		OnUpdate:          writeTextfile,
+		OnForget: func(id string) {
+			if srv != nil {
+				srv.Evict(id)
+			}
+		},
+	})
 	httpAddr := ""
 	if serveHTTP {
 		httpAddr = hs.addr
@@ -643,8 +653,9 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		if hs.legacy {
 			log.Warn("[metrics] listen is deprecated; use `aisk run --http -p PORT` or [http] enabled = true")
 		}
-		if hs.live && !httpapi.IsLoopback(hs.host) {
-			log.Warn("live usage is served on a non-loopback address; every request to /usage queries the providers with your logins",
+		loopback := httpapi.IsLoopback(hs.host)
+		if hs.live && !loopback && a.cfg.HTTP.AuthToken == "" {
+			log.Warn("live usage is served on a non-loopback address without authentication; every request to /usage queries the providers with your logins",
 				"addr", hs.addr)
 		}
 		// Bind before starting: a configured server that cannot listen is
@@ -653,9 +664,15 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("http: %w", err)
 		}
-		srv := httpapi.New(ctx, httpapi.Options{
-			Engine: eng, Version: version, Logger: log, LiveUsage: hs.live,
-			MinInterval: a.cfg.HTTP.MinInterval.Duration, ProbeTimeout: a.cfg.HTTP.ProbeTimeout.Duration,
+		srv = httpapi.New(ctx, httpapi.Options{
+			Engine:       eng,
+			Version:      version,
+			Logger:       log,
+			LiveUsage:    hs.live,
+			MinInterval:  a.cfg.HTTP.MinInterval.Duration,
+			ProbeTimeout: a.cfg.HTTP.ProbeTimeout.Duration,
+			AuthToken:    a.cfg.HTTP.AuthToken,
+			LoopbackOnly: loopback && a.cfg.HTTP.AuthToken == "",
 		})
 		log.Info("http listening", "addr", ln.Addr().String(), "live_usage", hs.live)
 		go func() {

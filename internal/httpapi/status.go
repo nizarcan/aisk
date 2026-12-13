@@ -1,22 +1,50 @@
 package httpapi
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/nizarcan/aisk/internal/engine"
 	"github.com/nizarcan/aisk/internal/provider"
+	"github.com/nizarcan/aisk/internal/state"
 	"github.com/nizarcan/aisk/internal/window"
 )
 
-// Health levels, worst last.
+// healthLevel orders severity from best to worst.
+type healthLevel int
+
+const (
+	levelOK healthLevel = iota
+	levelDegraded
+	levelFailing
+)
+
 const (
 	healthOK       = "ok"
 	healthDegraded = "degraded" // needs attention; a restart would not help
 	healthFailing  = "failing"  // the daemon is not doing its job
 )
+
+func (h healthLevel) String() string {
+	switch h {
+	case levelDegraded:
+		return healthDegraded
+	case levelFailing:
+		return healthFailing
+	default:
+		return healthOK
+	}
+}
+
+func worse(a, b healthLevel) healthLevel {
+	if b > a {
+		return b
+	}
+	return a
+}
 
 const (
 	// overdueAfter: a worker that has not started its due check this long
@@ -29,14 +57,6 @@ const (
 	heartbeatStale = 5 * time.Minute
 )
 
-func worse(a, b string) string {
-	rank := map[string]int{healthOK: 0, healthDegraded: 1, healthFailing: 2}
-	if rank[b] > rank[a] {
-		return b
-	}
-	return a
-}
-
 type problem struct {
 	Level  string `json:"level"`
 	Detail string `json:"detail"`
@@ -45,39 +65,44 @@ type problem struct {
 // accountHealth judges one account. Only a stalled worker is failing; probe,
 // ping, budget and login problems are degraded, since restarting the daemon
 // cannot fix them.
-func accountHealth(s engine.Snapshot, now time.Time) (string, []problem) {
-	level, out := healthOK, []problem{}
-	add := func(l, format string, a ...any) {
+func accountHealth(s engine.Snapshot, now time.Time) (healthLevel, []problem) {
+	level := levelOK
+	var out []problem
+	add := func(l healthLevel, format string, a ...any) {
 		level = worse(level, l)
-		out = append(out, problem{Level: l, Detail: fmt.Sprintf(format, a...)})
+		out = append(out, problem{Level: l.String(), Detail: fmt.Sprintf(format, a...)})
 	}
 	st := s.State
 	switch {
 	case !s.BusySince.IsZero():
 		if d := now.Sub(s.BusySince); d > stuckAfter {
-			add(healthFailing, "check/ping cycle running for %s", d.Round(time.Second))
+			add(levelFailing, "check/ping cycle running for %s", d.Round(time.Second))
 		}
 	case !s.Started.IsZero() && now.Sub(s.Started) > overdueAfter &&
 		!st.NextCheck.IsZero() && now.Sub(st.NextCheck) > overdueAfter:
-		add(healthFailing, "check overdue since %s", st.NextCheck.UTC().Format(time.RFC3339))
+		add(levelFailing, "check overdue since %s", st.NextCheck.UTC().Format(time.RFC3339))
 	}
 	if s.Paused {
 		return level, out
 	}
 	if st.ProbeKnown && !st.ProbeOK {
-		add(healthDegraded, "usage check failing (%d failures): %s", st.ProbeFailures, st.ProbeError)
+		add(levelDegraded, "usage check failing (%d failures): %s", st.ProbeFailures, st.ProbeError)
 	}
 	if st.PingKnown && !st.PingOK {
-		add(healthDegraded, "last ping failed (%d failures): %s", st.PingFailures, st.PingDetail)
+		add(levelDegraded, "last ping failed (%d failures): %s", st.PingFailures, st.PingDetail)
 	}
-	if st.Reason == "ping budget exhausted" {
-		add(healthDegraded, "ping budget exhausted")
+	if st.BudgetExhausted(now, s.MaxPings, s.WindowLength) {
+		add(levelDegraded, "ping budget exhausted")
 	}
 	switch {
 	case s.Login == nil:
-		add(healthDegraded, "login unreadable")
+		if s.LoginErr != "" {
+			add(levelDegraded, "login unreadable: %s", s.LoginErr)
+		} else {
+			add(levelDegraded, "login unreadable")
+		}
 	case !s.Login.LoginExpiresAt.IsZero() && s.Login.LoginExpiresAt.Sub(now) < provider.LoginWarnBefore:
-		add(healthDegraded, "login expires %s; log in again", s.Login.LoginExpiresAt.UTC().Format(time.RFC3339))
+		add(levelDegraded, "login expires %s; log in again", s.Login.LoginExpiresAt.UTC().Format(time.RFC3339))
 	}
 	return level, out
 }
@@ -96,27 +121,40 @@ type accHealth struct {
 	Problems []problem `json:"problems,omitempty"`
 }
 
+func (s *Server) daemonHealth(hb time.Time, now time.Time) (healthLevel, []problem) {
+	level := levelOK
+	problems := []problem{}
+	add := func(l healthLevel, d string) {
+		level = worse(level, l)
+		problems = append(problems, problem{Level: l.String(), Detail: d})
+	}
+	if !hb.IsZero() && now.Sub(hb) > heartbeatStale {
+		add(levelFailing, "supervisor heartbeat is "+now.Sub(hb).Round(time.Second).String()+" old")
+	}
+	if sc := s.opts.Engine.Scan(); sc.Error != "" {
+		add(levelFailing, "account scan failing since "+sc.ErrorSince.UTC().Format(time.RFC3339)+": "+sc.Error)
+	}
+	return level, problems
+}
+
 func (s *Server) health() healthDoc {
 	now := s.opts.Now()
 	snaps, hb := s.opts.Engine.Snapshots()
-	doc := healthDoc{Status: healthOK, Version: s.opts.Version, StartedAt: s.started, Heartbeat: hb,
-		Problems: []problem{}, Accounts: map[string]accHealth{}}
-	add := func(l, d string) {
-		doc.Status = worse(doc.Status, l)
-		doc.Problems = append(doc.Problems, problem{Level: l, Detail: d})
-	}
-	if !hb.IsZero() && now.Sub(hb) > heartbeatStale {
-		add(healthFailing, "supervisor heartbeat is "+now.Sub(hb).Round(time.Second).String()+" old")
-	}
-	if sc := s.opts.Engine.Scan(); sc.Error != "" {
-		add(healthFailing, "account scan failing since "+sc.ErrorSince.UTC().Format(time.RFC3339)+": "+sc.Error)
-	}
+	overall, problems := s.daemonHealth(hb, now)
+	accounts := make(map[string]accHealth, len(snaps))
 	for _, sn := range snaps {
 		l, ps := accountHealth(sn, now)
-		doc.Accounts[sn.Account.ID()] = accHealth{Status: l, Problems: ps}
-		doc.Status = worse(doc.Status, l)
+		accounts[sn.Account.ID()] = accHealth{Status: l.String(), Problems: ps}
+		overall = worse(overall, l)
 	}
-	return doc
+	return healthDoc{
+		Status:    overall.String(),
+		Version:   s.opts.Version,
+		StartedAt: s.started,
+		Heartbeat: hb,
+		Problems:  problems,
+		Accounts:  accounts,
+	}
 }
 
 // healthz: 503 when failing; degraded is 200 unless ?strict=1.
@@ -142,14 +180,16 @@ func windowsJSON(u *window.Usage) []windowJSON {
 	if u == nil {
 		return nil
 	}
-	out := []windowJSON{}
-	for i, w := range append([]window.Window{u.Session}, u.Others...) {
-		j := windowJSON{Name: w.Name, Session: i == 0, ResetsAt: w.ResetsAt, Limited: w.Limited}
+	out := make([]windowJSON, 0, 1+len(u.Others))
+	isSession := true
+	for w := range u.All() {
+		j := windowJSON{Name: w.Name, Session: isSession, ResetsAt: w.ResetsAt, Limited: w.Limited}
 		if w.HasUsed {
 			v := w.UsedPercent
 			j.UsedPercent = &v
 		}
 		out = append(out, j)
+		isSession = false
 	}
 	return out
 }
@@ -214,14 +254,15 @@ type loginJSON struct {
 	Note              string    `json:"note,omitempty"`
 }
 
-func toStatus(sn engine.Snapshot, now time.Time) accountStatus {
+func toStatus(sn engine.Snapshot, now time.Time) (accountStatus, healthLevel) {
 	a, st := sn.Account, sn.State
 	out := accountStatus{ID: a.ID(), Provider: a.Provider, Name: a.Name, Model: sn.Model, Adopted: a.Adopted,
 		Paused: sn.Paused, State: st.Reason, Busy: !sn.BusySince.IsZero()}
 	if sn.Paused {
-		out.State = "paused"
+		out.State = state.ReasonPaused
 	}
-	out.Health, out.Problems = accountHealth(sn, now)
+	lvl, probs := accountHealth(sn, now)
+	out.Health, out.Problems = lvl.String(), probs
 	out.Window.ResetsAt, out.Window.UsedPercent, out.Window.Confirmed = st.WindowResetsAt, st.WindowUsedPercent, st.WindowConfirmed
 	if st.Pending != nil {
 		out.Window.ConfirmAt = st.Pending.CheckAt
@@ -236,7 +277,9 @@ func toStatus(sn engine.Snapshot, now time.Time) accountStatus {
 		out.LastPing = &pingJSON{At: st.LastPing, OK: st.PingOK, Detail: st.PingDetail, CostUSD: st.PingCostUSD,
 			LastOK: st.LastPingOK, Failures: st.PingFailures}
 	}
-	out.Budget.Pings, out.Budget.Exhausted, out.Budget.Since = st.PingsInBudget, st.Reason == "ping budget exhausted", st.BudgetStart
+	out.Budget.Pings = st.PingsInBudget
+	out.Budget.Exhausted = st.BudgetExhausted(now, sn.MaxPings, sn.WindowLength)
+	out.Budget.Since = st.BudgetStart
 	if l := sn.Login; l != nil {
 		out.Login = &loginJSON{Plan: l.Plan, ExpiresAt: l.LoginExpiresAt, TokenExpiresAt: l.TokenExpiresAt,
 			SubscriptionUntil: l.SubscriptionUntil, Note: l.Note}
@@ -244,7 +287,7 @@ func toStatus(sn engine.Snapshot, now time.Time) accountStatus {
 	if sn.Usage != nil {
 		out.Usage = &usageJSON{CheckedAt: sn.UsageAt, Windows: windowsJSON(sn.Usage)}
 	}
-	return out
+	return out, lvl
 }
 
 type statusDoc struct {
@@ -257,13 +300,23 @@ type statusDoc struct {
 }
 
 func (s *Server) statusAll(w http.ResponseWriter, _ *http.Request) {
-	snaps, hb := s.opts.Engine.Snapshots()
-	sort.Slice(snaps, func(i, j int) bool { return snaps[i].Account.ID() < snaps[j].Account.ID() })
 	now := s.opts.Now()
-	doc := statusDoc{Version: s.opts.Version, StartedAt: s.started, Heartbeat: hb, Health: s.health().Status,
-		LiveUsage: s.opts.LiveUsage, Accounts: []accountStatus{}}
+	snaps, hb := s.opts.Engine.Snapshots()
+	slices.SortFunc(snaps, func(a, b engine.Snapshot) int { return cmp.Compare(a.Account.ID(), b.Account.ID()) })
+	overall, _ := s.daemonHealth(hb, now)
+	accounts := make([]accountStatus, 0, len(snaps))
 	for _, sn := range snaps {
-		doc.Accounts = append(doc.Accounts, toStatus(sn, now))
+		as, lvl := toStatus(sn, now)
+		overall = worse(overall, lvl)
+		accounts = append(accounts, as)
+	}
+	doc := statusDoc{
+		Version:   s.opts.Version,
+		StartedAt: s.started,
+		Heartbeat: hb,
+		Health:    overall.String(),
+		LiveUsage: s.opts.LiveUsage,
+		Accounts:  accounts,
 	}
 	writeJSON(w, http.StatusOK, doc)
 }
@@ -274,5 +327,6 @@ func (s *Server) statusOne(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown account "+r.PathValue("id"))
 		return
 	}
-	writeJSON(w, http.StatusOK, toStatus(sn, s.opts.Now()))
+	as, _ := toStatus(sn, s.opts.Now())
+	writeJSON(w, http.StatusOK, as)
 }

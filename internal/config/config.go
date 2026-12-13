@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -38,6 +39,11 @@ type HTTP struct {
 	MinInterval Duration `toml:"min_interval"`
 	// ProbeTimeout bounds one live read of one account.
 	ProbeTimeout Duration `toml:"probe_timeout"`
+	// AuthToken, when set, requires `Authorization: Bearer <token>` on all
+	// endpoints except /livez.
+	AuthToken string `toml:"auth_token"`
+	// AuthTokenFile reads AuthToken from a file (0600 recommended).
+	AuthTokenFile string `toml:"auth_token_file"`
 }
 
 // Default HTTP settings.
@@ -104,5 +110,18 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: http.min_interval must be >= 0 and http.probe_timeout positive", path)
 	}
 	c.Metrics.Textfile = paths.Expand(c.Metrics.Textfile)
+	if c.HTTP.AuthTokenFile != "" {
+		if c.HTTP.AuthToken != "" {
+			return nil, fmt.Errorf("%s: set only one of http.auth_token or http.auth_token_file", path)
+		}
+		raw, err := os.ReadFile(paths.Expand(c.HTTP.AuthTokenFile))
+		if err != nil {
+			return nil, fmt.Errorf("%s: http.auth_token_file: %w", path, err)
+		}
+		c.HTTP.AuthToken = strings.TrimSpace(string(raw))
+		if c.HTTP.AuthToken == "" {
+			return nil, fmt.Errorf("%s: http.auth_token_file is empty", path)
+		}
+	}
 	return c, nil
 }

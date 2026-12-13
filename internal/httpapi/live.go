@@ -1,10 +1,11 @@
 package httpapi
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,7 +31,7 @@ type flight struct {
 
 // liveReader reads usage endpoints on demand. Requests for an account whose
 // read is in flight wait for that read instead of starting another, and a
-// finished read younger than minInterval is reused.
+// successful finished read younger than minInterval is reused.
 type liveReader struct {
 	base        context.Context
 	now         func() time.Time
@@ -42,6 +43,26 @@ type liveReader struct {
 	flights map[string]*flight
 }
 
+func (l *liveReader) evict(id string) {
+	l.mu.Lock()
+	delete(l.flights, id)
+	l.mu.Unlock()
+}
+
+// pruneLocked removes expired finished flights so removed/renamed accounts do
+// not accumulate in memory.
+func (l *liveReader) pruneLocked(now time.Time) {
+	for id, f := range l.flights {
+		select {
+		case <-f.done:
+			if l.minInterval <= 0 || f.res.err != nil || now.Sub(f.res.at) >= l.minInterval {
+				delete(l.flights, id)
+			}
+		default:
+		}
+	}
+}
+
 // read returns a live result for a; cached is true when a finished read was
 // reused. The read itself is bounded by the server's context and the probe
 // timeout, not by ctx, so a client that disconnects does not cancel it for
@@ -49,11 +70,14 @@ type liveReader struct {
 func (l *liveReader) read(ctx context.Context, a *account.Account, p provider.Provider) (res liveResult, cached bool, err error) {
 	id := a.ID()
 	l.mu.Lock()
+	now := l.now()
 	f := l.flights[id]
 	if f != nil {
 		select {
 		case <-f.done:
-			if l.minInterval > 0 && l.now().Sub(f.res.at) < l.minInterval {
+			// Only reuse successful reads within minInterval; transient errors
+			// are not negative-cached.
+			if l.minInterval > 0 && f.res.err == nil && now.Sub(f.res.at) < l.minInterval {
 				l.mu.Unlock()
 				return f.res, true, nil
 			}
@@ -62,9 +86,10 @@ func (l *liveReader) read(ctx context.Context, a *account.Account, p provider.Pr
 		}
 	}
 	if f == nil {
+		l.pruneLocked(now)
 		f = &flight{done: make(chan struct{})}
 		l.flights[id] = f
-		go func() {
+		go func(f *flight) {
 			start := l.now()
 			pctx, cancel := context.WithTimeout(l.base, l.timeout)
 			u, refreshed, perr := provider.ProbeFresh(pctx, p, a)
@@ -77,7 +102,14 @@ func (l *liveReader) read(ctx context.Context, a *account.Account, p provider.Pr
 				l.observe(id, f.res)
 			}
 			close(f.done)
-		}()
+			if l.minInterval <= 0 || perr != nil {
+				l.mu.Lock()
+				if l.flights[id] == f {
+					delete(l.flights, id)
+				}
+				l.mu.Unlock()
+			}
+		}(f)
 	}
 	l.mu.Unlock()
 	select {
@@ -146,25 +178,34 @@ func (s *Server) liveEnabled(w http.ResponseWriter) bool {
 	return true
 }
 
-// usageAll reads every account concurrently; 502 only when all reads failed.
+// usageAll reads every account concurrently (bounded by MaxConcurrency); 502
+// only when all reads failed.
 func (s *Server) usageAll(w http.ResponseWriter, r *http.Request) {
 	if !s.liveEnabled(w) {
 		return
 	}
 	accts, err := s.opts.Accounts()
-	if err != nil {
+	if err != nil && len(accts) == 0 {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	sort.Slice(accts, func(i, j int) bool { return accts[i].ID() < accts[j].ID() })
+	slices.SortFunc(accts, func(a, b *account.Account) int { return cmp.Compare(a.ID(), b.ID()) })
 	doc := liveDoc{Accounts: make([]liveAccount, len(accts))}
+	sem := make(chan struct{}, s.opts.MaxConcurrency)
 	var wg sync.WaitGroup
 	for i, a := range accts {
 		wg.Add(1)
-		go func() {
+		go func(i int, a *account.Account) {
 			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-r.Context().Done():
+				doc.Accounts[i] = liveAccount{ID: a.ID(), Provider: a.Provider, Name: a.Name, Error: r.Context().Err().Error()}
+				return
+			}
 			doc.Accounts[i] = s.liveOne(r.Context(), a)
-		}()
+		}(i, a)
 	}
 	wg.Wait()
 	doc.FetchedAt = s.opts.Now()
@@ -186,21 +227,44 @@ func (s *Server) usageOne(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	accts, err := s.opts.Accounts()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	for _, a := range accts {
-		if a.ID() == id {
-			out := s.liveOne(r.Context(), a)
-			code := http.StatusOK
-			if !out.OK {
-				code = http.StatusBadGateway
+	var acct *account.Account
+	if s.opts.Account != nil {
+		a, err := s.opts.Account(id)
+		if errors.Is(err, account.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "unknown account "+id)
+			return
+		}
+		if err != nil {
+			// Invalid ID format (e.g. missing ':') is also 404 for this route.
+			if _, _, perr := account.ParseID(id); perr != nil {
+				writeError(w, http.StatusNotFound, "unknown account "+id)
+				return
 			}
-			writeJSON(w, code, out)
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		acct = a
+	} else {
+		accts, err := s.opts.Accounts()
+		if err != nil && len(accts) == 0 {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		for _, a := range accts {
+			if a.ID() == id {
+				acct = a
+				break
+			}
+		}
+		if acct == nil {
+			writeError(w, http.StatusNotFound, "unknown account "+id)
 			return
 		}
 	}
-	writeError(w, http.StatusNotFound, "unknown account "+id)
+	out := s.liveOne(r.Context(), acct)
+	code := http.StatusOK
+	if !out.OK {
+		code = http.StatusBadGateway
+	}
+	writeJSON(w, code, out)
 }
