@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -108,15 +110,23 @@ func (a *app) login(ctx context.Context, args []string) error {
 	}
 	if err := p.Login(ctx, acct, opts); err != nil {
 		if isNew {
-			account.Remove(acct, true)
+			if m, ok := p.(provider.LoginMover); ok {
+				_ = m.DropLogin(acct)
+			}
+			_ = account.Remove(acct, true)
 		}
 		return err
 	}
 	if isNew {
 		if err := acct.Save(); err != nil {
+			if m, ok := p.(provider.LoginMover); ok {
+				_ = m.DropLogin(acct)
+			}
+			_ = account.Remove(acct, true)
 			return err
 		}
 	}
+	engine.Notify(paths.StateDir(), "scan")
 	fmt.Fprintf(a.stdout, "\nAccount %s ready (%s, model %s).\n", acct.ID(), mode(acct), provider.Model(p, acct))
 	for _, c := range p.Doctor(ctx, acct) {
 		printCheck(a, c)
@@ -411,6 +421,7 @@ func (a *app) ping(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	engine.Notify(paths.StateDir(), "wake "+acct.ID())
 	fmt.Fprintln(a.stdout)
 	a.printStatus(acct, probeResult{}, true)
 	if res.Pinged && res.PingErr != nil {
@@ -434,12 +445,14 @@ func (a *app) pause(args []string, on bool) error {
 		if err := os.WriteFile(state.PausedFile(acct), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
 			return err
 		}
+		engine.Notify(paths.StateDir(), "wake "+acct.ID())
 		fmt.Fprintf(a.stdout, "%s paused\n", acct.ID())
 		return nil
 	}
 	if err := os.Remove(state.PausedFile(acct)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	engine.Notify(paths.StateDir(), "wake "+acct.ID())
 	fmt.Fprintf(a.stdout, "%s resumed\n", acct.ID())
 	return nil
 }
@@ -458,6 +471,10 @@ func (a *app) remove(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Wait for any running check/ping cycle to finish before removing or purging.
+	if lock, lerr := state.LockAccount(acct); lerr == nil {
+		defer lock.Unlock()
+	}
 	if err := account.Remove(acct, *purge); err != nil {
 		return err
 	}
@@ -473,6 +490,7 @@ func (a *app) remove(args []string) error {
 	} else {
 		fmt.Fprintf(a.stdout, "%s removed (login and state kept in %s; use --purge to delete)\n", acct.ID(), acct.Dir())
 	}
+	engine.Notify(paths.StateDir(), "scan")
 	return nil
 }
 
@@ -531,6 +549,7 @@ func (a *app) rename(args []string) error {
 			fmt.Fprintf(a.stderr, "aisk: removing the old login of %s: %v\n", acct.ID(), err)
 		}
 	}
+	engine.Notify(paths.StateDir(), "scan")
 	fmt.Fprintf(a.stdout, "%s renamed to %s\n", acct.ID(), moved.ID())
 	return nil
 }
@@ -611,43 +630,50 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		return err
 	}
 	log := newLogger(a.cfg, a.stderr, false)
-	lock, err := engine.DaemonLock(paths.StateDir())
+	layout := paths.Resolve()
+	lock, err := engine.DaemonLock(layout.StateDir)
 	if err != nil {
-		return fmt.Errorf("another aisk daemon is running for %s: %w", paths.StateDir(), err)
+		return fmt.Errorf("another aisk daemon is running for %s: %w", layout.StateDir, err)
 	}
 	defer lock.Unlock()
 
-	var eng *engine.Engine
-	render := func() string { return metrics.Render(eng, version) }
-	var writeMu sync.Mutex
-	writeTextfile := func() {
-		path := a.cfg.Metrics.Textfile
-		if path == "" {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	// Coalesce textfile updates onto a dedicated background writer so HTTP
+	// /usage responses and Step cycles never block on textfile disk I/O.
+	textfileDirty := make(chan struct{}, 1)
+	triggerTextfile := func() {
+		if a.cfg.Metrics.Textfile == "" {
 			return
 		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		if err := metrics.WriteTextfile(path, render()); err != nil {
-			log.Error("metrics textfile write failed", "path", path, "err", err)
+		select {
+		case textfileDirty <- struct{}{}:
+		default:
 		}
 	}
+
 	var srv *httpapi.Server
-	eng = engine.New(engine.Options{
+	eng := engine.New(engine.Options{
 		MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow,
 		Logger:            log,
-		OnUpdate:          writeTextfile,
+		OnUpdate:          triggerTextfile,
 		OnForget: func(id string) {
 			if srv != nil {
 				srv.Evict(id)
 			}
+			triggerTextfile()
 		},
 	})
 	httpAddr := ""
 	if serveHTTP {
 		httpAddr = hs.addr
 	}
-	log.Info("aisk starting", "version", version, "data", paths.DataDir(), "state", paths.StateDir(),
+	log.Info("aisk starting", "version", version, "data", layout.DataDir, "state", layout.StateDir,
 		"http", httpAddr, "live_usage", serveHTTP && hs.live, "metrics_textfile", a.cfg.Metrics.Textfile)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
 
 	if serveHTTP {
 		if hs.legacy {
@@ -664,7 +690,7 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("http: %w", err)
 		}
-		srv = httpapi.New(ctx, httpapi.Options{
+		srv = httpapi.New(runCtx, httpapi.Options{
 			Engine:       eng,
 			Version:      version,
 			Logger:       log,
@@ -675,26 +701,90 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 			LoopbackOnly: loopback && a.cfg.HTTP.AuthToken == "",
 		})
 		log.Info("http listening", "addr", ln.Addr().String(), "live_usage", hs.live)
+		wg.Add(1)
 		go func() {
-			if err := httpapi.Serve(ctx, ln, srv.Handler()); err != nil {
+			defer wg.Done()
+			if err := httpapi.Serve(runCtx, ln, srv.Handler()); err != nil {
 				log.Error("http server failed", "addr", hs.addr, "err", err)
+				select {
+				case errCh <- fmt.Errorf("http server: %w", err):
+				default:
+				}
+				cancelRun()
 			}
 		}()
 	}
+
+	// Instant CLI wakeup socket + SIGHUP rescan trigger.
+	wg.Add(1)
 	go func() {
-		t := time.NewTicker(a.cfg.Metrics.Interval.Duration)
-		defer t.Stop()
+		defer wg.Done()
+		eng.ServeControl(runCtx, layout.StateDir)
+	}()
+
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
 		for {
-			eng.RefreshLogins()
-			writeTextfile()
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
-			case <-t.C:
+			case <-hupCh:
+				log.Info("received SIGHUP; rescanning accounts")
+				eng.TriggerScan()
 			}
 		}
 	}()
-	err = eng.Run(ctx)
+
+	// Periodic login lifetime refresh & coalesced Prometheus textfile writer.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		lastWritten := ""
+		writeTextfile := func() {
+			path := a.cfg.Metrics.Textfile
+			if path == "" {
+				return
+			}
+			rendered := metrics.Render(eng, version)
+			if rendered == lastWritten {
+				return
+			}
+			if err := metrics.WriteTextfile(path, rendered); err != nil {
+				log.Error("metrics textfile write failed", "path", path, "err", err)
+				return
+			}
+			lastWritten = rendered
+		}
+		t := time.NewTicker(a.cfg.Metrics.Interval.Duration)
+		defer t.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				writeTextfile()
+				return
+			case <-textfileDirty:
+				writeTextfile()
+			case <-t.C:
+				eng.RefreshLogins()
+				writeTextfile()
+			}
+		}
+	}()
+
+	runErr := eng.Run(runCtx)
+	cancelRun()
+	wg.Wait()
+	select {
+	case srvErr := <-errCh:
+		if runErr == nil {
+			runErr = srvErr
+		}
+	default:
+	}
 	log.Info("aisk stopped")
-	return err
+	return runErr
 }

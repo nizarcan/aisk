@@ -270,6 +270,61 @@ func TestDaemonRunHotReloadRemoveAndCorruptIsolation(t *testing.T) {
 	}
 }
 
+func TestControlSocketInstantWakeup(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AISK_HOME", home)
+	stateDir := filepath.Join(home, "state")
+
+	prov := &daemonTestProv{id: "waketest"}
+	reg := provider.NewRegistry()
+	reg.Register(prov)
+
+	// Very long polling intervals: only control socket wakeups can make this
+	// test pass quickly.
+	e := New(Options{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Provider:       reg.Get,
+		RescanInterval: time.Hour,
+		PollSlice:      time.Hour,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go e.ServeControl(ctx, stateDir)
+	waitFor(t, 2*time.Second, func() bool {
+		_, err := os.Stat(ControlSocket(stateDir))
+		return err == nil
+	}, "control socket created")
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- e.Run(ctx) }()
+
+	// Add an account after startup and notify via control socket.
+	a := &account.Account{Provider: prov.id, Name: "fast", CreatedAt: time.Now().UTC()}
+	if err := a.Save(); err != nil {
+		t.Fatal(err)
+	}
+	Notify(stateDir, "scan")
+
+	waitFor(t, 2*time.Second, func() bool {
+		return prov.probes.Load() >= 1
+	}, "newly added account scanned immediately")
+
+	// Wake the sleeping worker via "wake <id>" and verify a second probe runs.
+	before := prov.probes.Load()
+	Notify(stateDir, "wake "+a.ID())
+	waitFor(t, 2*time.Second, func() bool {
+		return prov.probes.Load() > before
+	}, "sleeping worker woken immediately")
+
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not exit on cancel")
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

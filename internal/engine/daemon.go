@@ -18,13 +18,15 @@ const (
 )
 
 // Run supervises one goroutine per registered account until ctx ends. The
-// registry is rescanned periodically so `aisk login` / `aisk remove` take
-// effect without a restart.
+// registry is rescanned periodically and whenever TriggerScan/TriggerAccount
+// is signaled, so `aisk login`, `aisk remove`, `aisk pause`, etc. take effect
+// immediately without a restart.
 func (e *Engine) Run(ctx context.Context) error {
 	log := e.opts.Logger
 	type worker struct {
 		cancel context.CancelFunc
 		done   chan struct{}
+		wake   chan struct{}
 	}
 	workers := map[string]*worker{}
 	var stopMu sync.Mutex
@@ -76,14 +78,14 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			e.setStarted(id)
 			wctx, cancel := context.WithCancel(ctx)
-			w := &worker{cancel: cancel, done: make(chan struct{})}
+			w := &worker{cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1)}
 			workers[id] = w
 			log.Info("account started", "account", id, "model", provider.Model(p, a), "adopted", a.Adopted)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer close(w.done)
-				e.loop(wctx, a, p)
+				e.loop(wctx, a, p, w.wake)
 			}()
 		}
 		for id, w := range workers {
@@ -104,6 +106,9 @@ func (e *Engine) Run(ctx context.Context) error {
 						delete(stopping, id)
 					}
 					stopMu.Unlock()
+					// Re-scan in case an account with the same ID was re-added
+					// while this worker was draining.
+					e.TriggerScan()
 				}(id, w)
 			}
 		}
@@ -124,13 +129,22 @@ func (e *Engine) Run(ctx context.Context) error {
 		case <-tick.C:
 			e.Beat()
 			scan()
+		case <-e.scanCh:
+			scan()
+		case id := <-e.wakeCh:
+			if w, ok := workers[id]; ok {
+				select {
+				case w.wake <- struct{}{}:
+				default:
+				}
+			}
 		}
 	}
 }
 
-// loop runs Step for one account, sleeping in slices so pause/resume and
-// manual pings (which change the state file) are noticed promptly.
-func (e *Engine) loop(ctx context.Context, a *account.Account, p provider.Provider) {
+// loop runs Step for one account, sleeping until the next check while watching
+// both instant wakeup signals and periodic state/pause file checks.
+func (e *Engine) loop(ctx context.Context, a *account.Account, p provider.Provider, wake <-chan struct{}) {
 	log := e.opts.Logger.With("account", a.ID())
 	timer := time.NewTimer(0)
 	if !timer.Stop() {
@@ -166,6 +180,15 @@ func (e *Engine) loop(ctx context.Context, a *account.Account, p provider.Provid
 			select {
 			case <-ctx.Done():
 				return
+			case <-wake:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				log.Info("woken by control signal; re-checking")
+				goto nextStep
 			case <-timer.C:
 			}
 			if state.Paused(a) != paused || !state.ModTime(a).Equal(mtime) {
@@ -173,6 +196,7 @@ func (e *Engine) loop(ctx context.Context, a *account.Account, p provider.Provid
 				break
 			}
 		}
+	nextStep:
 	}
 }
 

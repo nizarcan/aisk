@@ -124,6 +124,8 @@ type Engine struct {
 	busy      map[string]time.Time
 	scan      ScanStatus
 	heartbeat time.Time
+	scanCh    chan struct{}
+	wakeCh    chan string
 }
 
 // New builds an engine with defaults filled in.
@@ -155,7 +157,27 @@ func New(opts Options) *Engine {
 		stats:   map[string]Stats{},
 		started: map[string]time.Time{},
 		busy:    map[string]time.Time{},
+		scanCh:  make(chan struct{}, 1),
+		wakeCh:  make(chan string, 64),
 	}
+}
+
+// TriggerScan requests an immediate account registry rescan in Run.
+func (e *Engine) TriggerScan() {
+	select {
+	case e.scanCh <- struct{}{}:
+	default:
+	}
+}
+
+// TriggerAccount wakes one account's worker loop immediately (and also triggers
+// a rescan in case the account was just added or removed).
+func (e *Engine) TriggerAccount(id string) {
+	select {
+	case e.wakeCh <- id:
+	default:
+	}
+	e.TriggerScan()
 }
 
 func (e *Engine) now() time.Time { return e.opts.Now() }
