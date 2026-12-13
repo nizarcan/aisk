@@ -167,7 +167,7 @@ func TestRankCheapest(t *testing.T) {
 	serveCatalog(t)
 	bin, _ := fakeCLI(t, "")
 	a.CLI = bin
-	got, err := candidates(context.Background(), a, bin, CheapestAlias)
+	got, err := candidates(context.Background(), a, bin, CheapestAlias, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,8 +179,13 @@ func TestRankCheapest(t *testing.T) {
 	if strings.Join(ids, " ") != want {
 		t.Fatalf("got %v, want %s (free, contributor, deprecated and uninstalled models skipped)", ids, want)
 	}
-	if _, err := os.Stat(catalogCache()); err != nil {
+	raw, err := os.ReadFile(catalogCache())
+	if err != nil {
 		t.Fatalf("catalog not cached: %v", err)
+	}
+	// Cache must store only the compact opencode-go section, not other providers.
+	if strings.Contains(string(raw), `"opencode":{`) {
+		t.Fatalf("cache should only persist the opencode-go section, got %s", raw)
 	}
 }
 
@@ -206,14 +211,64 @@ func TestCatalogOfflineUsesStaleCache(t *testing.T) {
 	a := newAccount(t, true)
 	serveCatalog(t)
 	bin, _ := fakeCLI(t, "")
-	if _, err := candidates(context.Background(), a, bin, CheapestAlias); err != nil {
+	if _, err := candidates(context.Background(), a, bin, CheapestAlias, false); err != nil {
 		t.Fatal(err)
 	}
 	old := time.Now().Add(-48 * time.Hour)
 	os.Chtimes(catalogCache(), old, old)
 	t.Setenv("AISK_MODELS_DEV_URL", "http://127.0.0.1:1/unreachable")
-	got, err := candidates(context.Background(), a, bin, CheapestAlias)
+	got, err := candidates(context.Background(), a, bin, CheapestAlias, false)
 	if err != nil || got[0].ID != "opencode-go/hy4-flash" {
 		t.Fatalf("stale cache not used: %v %v", got, err)
+	}
+}
+
+func TestPingAccumulatesMultiStepCost(t *testing.T) {
+	a := newAccount(t, true)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "opencode")
+	script := `#!/bin/sh
+case "$*" in *"session delete"*) exit 0 ;; esac
+echo '{"type":"text","part":{"type":"text","text":"Hi"}}'
+echo '{"type":"step_finish","part":{"type":"step-finish","cost":0.001}}'
+echo '{"type":"step_finish","part":{"type":"step-finish","cost":0.002}}'
+`
+	os.WriteFile(bin, []byte(script), 0o755)
+	a.CLI = bin
+	a.Model = "opencode-go/test-model"
+	res, err := adapter{}.Ping(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.CostUSD == nil || *res.CostUSD < 0.0029 || *res.CostUSD > 0.0031 {
+		t.Fatalf("expected accumulated cost ~0.003, got %v", res.CostUSD)
+	}
+}
+
+func TestPingShortCircuitsAuthError(t *testing.T) {
+	a := newAccount(t, true)
+	serveCatalog(t)
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	os.WriteFile(filepath.Join(dir, "models.txt"), []byte(modelsOutput), 0o644)
+	bin := filepath.Join(dir, "opencode")
+	script := `#!/bin/sh
+echo "$*" >> ` + log + `
+case "$*" in
+  *" models"|models) cat ` + filepath.Join(dir, "models.txt") + `; exit 0 ;;
+  *"session delete"*) exit 0 ;;
+esac
+echo '{"type":"error","error":"Unauthorized: invalid API key"}'
+exit 1
+`
+	os.WriteFile(bin, []byte(script), 0o755)
+	a.CLI = bin
+	if _, err := (adapter{}).Ping(context.Background(), a); err == nil {
+		t.Fatal("expected error")
+	}
+	raw, _ := os.ReadFile(log)
+	// Must only attempt 1 model (not all 3) on an auth error.
+	if n := strings.Count(string(raw), "run --session"); n != 1 {
+		t.Fatalf("expected 1 run attempt on auth error, got %d:\n%s", n, raw)
 	}
 }

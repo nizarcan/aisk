@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,6 +83,20 @@ func cliArgs(a *account.Account, args ...string) []string {
 		return args
 	}
 	return append([]string{"--standalone"}, args...)
+}
+
+var managedDropEnv = []string{
+	"OPENCODE_API_KEY",
+	"OPENCODE_CONFIG",
+	"OPENCODE_CONFIG_CONTENT",
+	"OPENCODE_SERVER_PASSWORD",
+}
+
+func dropEnvFor(a *account.Account) []string {
+	if !a.Adopted {
+		return managedDropEnv
+	}
+	return nil
 }
 
 // envFor isolates a managed account's OpenCode data and configuration.
@@ -179,6 +194,27 @@ type event struct {
 	} `json:"part"`
 }
 
+// isNonModelError reports errors that retrying a different model cannot fix
+// (authentication failures, revoked credentials, unreachable network).
+func isNonModelError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"unauthorized",
+		"not logged in",
+		"not authenticated",
+		"invalid api key",
+		"authentication failed",
+		"forbidden",
+		"connection refused",
+		"no such host",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // Ping tries the account's model; with the "cheapest" alias it falls
 // through to the next cheapest model when one is refused (for example by
 // the workspace privacy setting).
@@ -190,7 +226,7 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 	if err := os.MkdirAll(a.WorkDir(), 0o700); err != nil {
 		return nil, err
 	}
-	models, err := candidates(ctx, a, cli, provider.Model(p, a))
+	models, err := candidates(ctx, a, cli, provider.Model(p, a), true)
 	if err != nil {
 		return nil, err
 	}
@@ -205,18 +241,28 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 			return nil, err
 		}
 		errs = append(errs, fmt.Sprintf("%s: %v", m.ID, err))
+		if isNonModelError(err) {
+			break
+		}
 	}
+	invalidateAvailableModels(a, cli)
 	return nil, errors.New(strings.Join(errs, "; "))
 }
 
 func pingOnce(ctx context.Context, a *account.Account, cli, model string) (*provider.PingResult, error) {
-	env := provider.Env(cli, envFor(a)...)
+	env := provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...)
 	id := sessionID()
 	// Always remove the throwaway session, also after failures and timeouts.
 	defer func() {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
 		defer cancel()
-		provider.Run(dctx, deleteTimeout, a.WorkDir(), env, cli, cliArgs(a, "session", "delete", id)...)
+		dres, derr := provider.Run(dctx, deleteTimeout, a.WorkDir(), env, cli, cliArgs(a, "session", "delete", id)...)
+		if derr != nil {
+			slog.Warn("opencode throwaway session cleanup failed", "account", a.ID(), "session", id, "err", derr)
+		} else if dres.ExitCode != 0 {
+			slog.Warn("opencode throwaway session cleanup exited non-zero", "account", a.ID(), "session", id,
+				"exit", dres.ExitCode, "detail", provider.Tail(provider.Clean(dres.Stderr), 200))
+		}
 	}()
 
 	start := time.Now()
@@ -247,11 +293,18 @@ func pingOnce(ctx context.Context, a *account.Account, cli, model string) (*prov
 		case ev.Type == "text":
 			reply.WriteString(ev.Part.Text)
 		case ev.Type == "step_finish" && ev.Part.Cost != nil:
-			c := *ev.Part.Cost
-			cost = &c
+			if cost == nil {
+				c := *ev.Part.Cost
+				cost = &c
+			} else {
+				*cost += *ev.Part.Cost
+			}
 		case ev.Type == "error" || len(ev.Error) > 0:
 			errMsg = provider.Clean(string(ev.Error))
 		}
+	}
+	if serr := sc.Err(); serr != nil && errMsg == "" {
+		errMsg = "reading output: " + serr.Error()
 	}
 	if res.ExitCode != 0 || errMsg != "" || reply.Len() == 0 {
 		detail := errMsg
@@ -277,7 +330,7 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 			return err
 		}
 		fmt.Fprintf(opts.Stdout, "Starting OpenCode login for %s (isolated under %s)\n", a.ID(), a.HomeDir())
-		env := provider.Env(cli, envFor(a)...)
+		env := provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...)
 		if err := provider.RunInteractive(ctx, opts, a.HomeDir(), env, cli, cliArgs(a, append([]string{"auth", "login", "opencode-go"}, opts.ExtraArgs...)...)...); err != nil {
 			return fmt.Errorf("opencode auth login: %w", err)
 		}
@@ -306,43 +359,33 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 
 func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Check {
 	var checks []provider.Check
-	cli, err := provider.FindCLI(a, p.ID(), "opencode")
-	if err != nil {
-		checks = append(checks, provider.Check{Name: "cli", Detail: err.Error()})
-	} else {
-		res, rerr := provider.Run(ctx, 30*time.Second, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "--version")
-		ok := rerr == nil && res.ExitCode == 0
-		detail := cli
-		if res != nil {
-			detail += " " + provider.Clean(res.Stdout)
+	cli, cliChk, ok := provider.CheckCLI(ctx, a, p.ID(), "opencode", envFor(a))
+	checks = append(checks, cliChk)
+	if ok {
+		lres, lerr := provider.Run(ctx, time.Minute, os.TempDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, cliArgs(a, "auth", "list")...)
+		found := lerr == nil && strings.Contains(provider.Clean(lres.Stdout), "OpenCode Go")
+		d := "OpenCode Go credential present"
+		if !found {
+			d = "no OpenCode Go credential in `opencode auth list`"
 		}
-		checks = append(checks, provider.Check{Name: "cli", OK: ok, Detail: detail})
-		if ok {
-			lres, lerr := provider.Run(ctx, time.Minute, os.TempDir(), provider.Env(cli, envFor(a)...), cli, cliArgs(a, "auth", "list")...)
-			found := lerr == nil && strings.Contains(provider.Clean(lres.Stdout), "OpenCode Go")
-			d := "OpenCode Go credential present"
-			if !found {
-				d = "no OpenCode Go credential in `opencode auth list`"
-			}
-			checks = append(checks, provider.Check{Name: "login", OK: found, Detail: d})
-			alias := provider.Model(p, a)
-			if models, merr := candidates(ctx, a, cli, alias); merr != nil {
-				checks = append(checks, provider.Check{Name: "model", Detail: merr.Error()})
-			} else {
-				var names []string
-				for _, m := range models {
-					if m.Input > 0 {
-						names = append(names, fmt.Sprintf("%s ($%.2f/$%.2f per 1M, ~$%.5f/ping)", m.ID, m.Input, m.Output, m.PingCost()))
-					} else {
-						names = append(names, m.ID)
-					}
+		checks = append(checks, provider.Check{Name: "login", OK: found, Detail: d})
+		alias := provider.Model(p, a)
+		if models, merr := candidates(ctx, a, cli, alias, false); merr != nil {
+			checks = append(checks, provider.Check{Name: "model", Detail: merr.Error()})
+		} else {
+			var names []string
+			for _, m := range models {
+				if m.Input > 0 {
+					names = append(names, fmt.Sprintf("%s ($%.2f/$%.2f per 1M, ~$%.5f/ping)", m.ID, m.Input, m.Output, m.PingCost()))
+				} else {
+					names = append(names, m.ID)
 				}
-				d := strings.Join(names, ", then ")
-				if alias == CheapestAlias {
-					d = "cheapest -> " + d
-				}
-				checks = append(checks, provider.Check{Name: "model", OK: true, Detail: d})
 			}
+			d := strings.Join(names, ", then ")
+			if alias == CheapestAlias {
+				d = "cheapest -> " + d
+			}
+			checks = append(checks, provider.Check{Name: "model", OK: true, Detail: d})
 		}
 	}
 	if _, err := readToken(a); err != nil {
@@ -353,12 +396,8 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 	if err != nil {
 		checks = append(checks, provider.Check{Name: "usage", Detail: err.Error()})
 	} else {
-		reset := "-"
-		if !u.Session.ResetsAt.IsZero() {
-			reset = u.Session.ResetsAt.UTC().Format("2006-01-02 15:04 UTC")
-		}
 		checks = append(checks, provider.Check{Name: "usage", OK: true,
-			Detail: fmt.Sprintf("rolling %.0f%% used, resets %s", u.Session.UsedPercent, reset)})
+			Detail: fmt.Sprintf("rolling %.0f%% used, resets %s", u.Session.UsedPercent, provider.FormatResetTime(u.Session.ResetsAt))})
 	}
 	return checks
 }

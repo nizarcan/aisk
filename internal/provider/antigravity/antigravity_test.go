@@ -241,16 +241,29 @@ func TestResolveModelOrder(t *testing.T) {
 `+sampleModelsOutput+`
 EOF
 `)
-	got, err := resolveModel(context.Background(), a, a.CLI, "hydrogen")
+	got, err := resolveModel(context.Background(), a, a.CLI, "hydrogen", false)
 	if err != nil || got != "gemini-5-hydrogen-low" {
 		t.Fatalf("hydrogen -> %q (%v)", got, err)
 	}
-	got, err = resolveModel(context.Background(), a, a.CLI, "neon")
+	got, err = resolveModel(context.Background(), a, a.CLI, "neon", false)
 	if err != nil || got != "gemini-4-neon-low" {
 		t.Fatalf("neon -> %q (%v)", got, err)
 	}
-	got, err = resolveModel(context.Background(), a, a.CLI, "gemini-4-carbon-high")
+	got, err = resolveModel(context.Background(), a, a.CLI, "gemini-4-carbon-high", false)
 	if err != nil || got != "gemini-4-carbon-high" {
 		t.Fatalf("explicit -> %q (%v)", got, err)
+	}
+}
+
+func TestProbeHandlesBannerAndANSI(t *testing.T) {
+	a := newAccount(t)
+	a.CLI = fakeCLI(t, `printf '\033[32mFetching usage...\033[0m\n'
+cat <<'EOF'
+`+sampleUsageJSON+`
+EOF
+`)
+	u, err := adapter{}.Probe(context.Background(), a)
+	if err != nil || u.Session.Name != "gemini-5h" {
+		t.Fatalf("expected banner/ANSI to be stripped, got u=%+v err=%v", u, err)
 	}
 }

@@ -370,3 +370,22 @@ func TestCredentialsFallBackToFileWithoutKeychain(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBuildSecurityWriteLineNeverLeaksToArgv(t *testing.T) {
+	// Small secret uses hex (-X).
+	line, err := buildSecurityWriteLine("Claude Code-credentials-12345678", "alice", []byte(`{"claudeAiOauth":{"accessToken":"tok"}}`))
+	if err != nil || !strings.Contains(line, "-X ") {
+		t.Fatalf("small secret: line=%q err=%v", line, err)
+	}
+	// Large JSON (>2000 bytes so hex exceeds 4000) falls back to single-quoted -w over stdin.
+	big := `{"claudeAiOauth":{"accessToken":"` + strings.Repeat("a", 2500) + `"}}`
+	line, err = buildSecurityWriteLine("Claude Code-credentials-12345678", "alice", []byte(big))
+	if err != nil || !strings.Contains(line, "-w '") || len(line) >= securityLineMax {
+		t.Fatalf("large secret: len=%d err=%v", len(line), err)
+	}
+	// Oversized secret (>4000 bytes) fails safely instead of leaking on argv.
+	huge := `{"claudeAiOauth":{"accessToken":"` + strings.Repeat("a", 5000) + `"}}`
+	if _, err := buildSecurityWriteLine("Claude Code-credentials-12345678", "alice", []byte(huge)); err == nil {
+		t.Fatal("expected error for oversized secret")
+	}
+}

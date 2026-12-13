@@ -21,12 +21,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nizarcan/aisk/internal/account"
@@ -36,10 +37,11 @@ import (
 )
 
 const (
-	pingTimeout  = 3 * time.Minute
-	probeTimeout = 30 * time.Second
-	cleanTimeout = time.Minute
-	prompt       = "Reply with one word: hi"
+	pingTimeout   = 3 * time.Minute
+	probeTimeout  = 30 * time.Second
+	cleanTimeout  = time.Minute
+	modelCacheTTL = 6 * time.Hour
+	prompt        = "Reply with one word: hi"
 )
 
 type adapter struct{}
@@ -90,6 +92,18 @@ func hasTokenFile(home string) bool {
 		}
 	}
 	return false
+}
+
+var managedDropEnv = []string{
+	"GEMINI_API_KEY",
+	"GOOGLE_API_KEY",
+}
+
+func dropEnvFor(a *account.Account) []string {
+	if !a.Adopted {
+		return managedDropEnv
+	}
+	return nil
 }
 
 func envFor(a *account.Account) []string {
@@ -221,12 +235,24 @@ func looksNotSignedIn(s string) bool {
 		strings.Contains(l, "not logged in")
 }
 
+// extractJSONObject strips ANSI escapes and slices from the first '{' to the
+// last '}' so leading/trailing CLI status lines do not break JSON decoding.
+func extractJSONObject(s string) []byte {
+	clean := provider.Clean(s)
+	if start := strings.IndexByte(clean, '{'); start >= 0 {
+		if end := strings.LastIndexByte(clean, '}'); end >= start {
+			return []byte(clean[start : end+1])
+		}
+	}
+	return []byte(clean)
+}
+
 func (p adapter) Probe(ctx context.Context, a *account.Account) (*window.Usage, error) {
 	cli, err := provider.FindCLI(a, p.ID(), "agy")
 	if err != nil {
 		return nil, err
 	}
-	res, err := provider.Run(ctx, probeTimeout, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "usage", "--json")
+	res, err := provider.Run(ctx, probeTimeout, os.TempDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "usage", "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +261,7 @@ func (p adapter) Probe(ctx context.Context, a *account.Account) (*window.Usage, 
 		return nil, fmt.Errorf("%w: %s", provider.ErrNotLoggedIn, provider.Tail(combined, 200))
 	}
 	var resp usageResponse
-	if err := json.Unmarshal([]byte(res.Stdout), &resp); err != nil {
+	if err := json.Unmarshal(extractJSONObject(res.Stdout), &resp); err != nil {
 		if res.ExitCode != 0 {
 			return nil, fmt.Errorf("agy usage exited %d: %s", res.ExitCode, provider.Tail(combined, 200))
 		}
@@ -319,43 +345,50 @@ func parseGeminiModel(id, family string) (ver []int, effort string, ok bool) {
 			return nil, "", false
 		}
 	}
-	for _, part := range strings.Split(vStr, ".") {
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return nil, "", false
-		}
-		ver = append(ver, n)
+	ver, ok = provider.ParseDottedVersion(vStr)
+	if !ok {
+		return nil, "", false
 	}
 	return ver, effort, true
 }
 
-func compareVersion(a, b []int) int {
-	for i := 0; i < len(a) || i < len(b); i++ {
-		var x, y int
-		if i < len(a) {
-			x = a[i]
-		}
-		if i < len(b) {
-			y = b[i]
-		}
-		if x != y {
-			if x > y {
-				return 1
-			}
-			return -1
-		}
-	}
-	return 0
+type cachedModel struct {
+	model string
+	at    time.Time
+}
+
+var (
+	modelCacheMu sync.Mutex
+	modelCache   = map[string]cachedModel{}
+)
+
+func modelCacheKey(a *account.Account, cli, alias string) string {
+	return homeFor(a) + "\x00" + cli + "\x00" + alias
+}
+
+func invalidateModelCache(a *account.Account, cli, alias string) {
+	modelCacheMu.Lock()
+	delete(modelCache, modelCacheKey(a, cli, alias))
+	modelCacheMu.Unlock()
 }
 
 // resolveModel turns a bare Gemini family alias ("hydrogen") into the newest
 // listed "gemini-<version>-<family>-low" (preferring the lowest effort tier)
 // from `agy models`. Full model IDs pass through unchanged.
-func resolveModel(ctx context.Context, a *account.Account, cli, model string) (string, error) {
+func resolveModel(ctx context.Context, a *account.Account, cli, model string, useCache bool) (string, error) {
 	if !familyRE.MatchString(model) {
 		return model, nil
 	}
-	res, err := provider.Run(ctx, probeTimeout, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "models")
+	key := modelCacheKey(a, cli, model)
+	if useCache {
+		modelCacheMu.Lock()
+		c, ok := modelCache[key]
+		modelCacheMu.Unlock()
+		if ok && time.Since(c.at) < modelCacheTTL {
+			return c.model, nil
+		}
+	}
+	res, err := provider.Run(ctx, probeTimeout, os.TempDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "models")
 	if err != nil {
 		return "", fmt.Errorf("resolve model %q: %w", model, err)
 	}
@@ -384,7 +417,7 @@ func resolveModel(ctx context.Context, a *account.Account, cli, model string) (s
 			best, bestVer, bestRank = id, ver, rank
 			continue
 		}
-		cmp := compareVersion(ver, bestVer)
+		cmp := provider.CompareVersion(ver, bestVer)
 		if cmp > 0 || (cmp == 0 && rank < bestRank) {
 			best, bestVer, bestRank = id, ver, rank
 		}
@@ -392,6 +425,9 @@ func resolveModel(ctx context.Context, a *account.Account, cli, model string) (s
 	if best == "" {
 		return "", fmt.Errorf("no listed Antigravity model in the %q family", model)
 	}
+	modelCacheMu.Lock()
+	modelCache[key] = cachedModel{model: best, at: time.Now()}
+	modelCacheMu.Unlock()
 	return best, nil
 }
 
@@ -410,11 +446,12 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 	if err := os.MkdirAll(a.WorkDir(), 0o700); err != nil {
 		return nil, err
 	}
-	model, err := resolveModel(ctx, a, cli, provider.Model(p, a))
+	alias := provider.Model(p, a)
+	model, err := resolveModel(ctx, a, cli, alias, true)
 	if err != nil {
 		return nil, err
 	}
-	env := provider.Env(cli, envFor(a)...)
+	env := provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...)
 	start := time.Now()
 	res, err := provider.Run(ctx, pingTimeout, a.WorkDir(), env, cli,
 		"-p", prompt,
@@ -423,19 +460,30 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 		"--sandbox",
 		"--output-format", "json",
 	)
-	if err != nil {
-		return nil, err
-	}
 	var resp pingResponse
-	parseErr := json.Unmarshal([]byte(res.Stdout), &resp)
+	var parseErr error
+	if res != nil && res.Stdout != "" {
+		parseErr = json.Unmarshal(extractJSONObject(res.Stdout), &resp)
+	}
 	if resp.ConversationID != "" {
 		defer func(id string) {
 			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanTimeout)
 			defer cancel()
-			provider.Run(dctx, cleanTimeout, a.WorkDir(), env, cli, "conversations", "clean", "--yes", id)
+			cres, cerr := provider.Run(dctx, cleanTimeout, a.WorkDir(), env, cli, "conversations", "clean", "--yes", id)
+			if cerr != nil {
+				slog.Warn("antigravity throwaway conversation cleanup failed", "account", a.ID(), "conversation", id, "err", cerr)
+			} else if cres.ExitCode != 0 {
+				slog.Warn("antigravity throwaway conversation cleanup exited non-zero", "account", a.ID(), "conversation", id,
+					"exit", cres.ExitCode, "detail", provider.Tail(provider.Clean(cres.Stderr), 200))
+			}
 		}(resp.ConversationID)
 	}
+	if err != nil {
+		invalidateModelCache(a, cli, alias)
+		return nil, err
+	}
 	if res.ExitCode != 0 || parseErr != nil || (resp.Status != "" && resp.Status != "SUCCESS") || resp.Error != "" || strings.TrimSpace(resp.Response) == "" {
+		invalidateModelCache(a, cli, alias)
 		detail := resp.Error
 		if detail == "" {
 			detail = provider.Clean(res.Stderr)
@@ -461,7 +509,7 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 		return err
 	}
 	if a.Adopted {
-		res, err := provider.Run(ctx, probeTimeout, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "login", "--status")
+		res, err := provider.Run(ctx, probeTimeout, os.TempDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "login", "--status")
 		if err != nil {
 			return err
 		}
@@ -476,7 +524,7 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 	}
 	fmt.Fprintf(opts.Stdout, "Starting Antigravity login for %s (isolated under %s)\n", a.ID(), a.HomeDir())
 	args := append([]string{"login"}, opts.ExtraArgs...)
-	if err := provider.RunInteractive(ctx, opts, a.HomeDir(), provider.Env(cli, envFor(a)...), cli, args...); err != nil {
+	if err := provider.RunInteractive(ctx, opts, a.HomeDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, args...); err != nil {
 		return fmt.Errorf("agy login: %w", err)
 	}
 	return nil
@@ -484,22 +532,12 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 
 func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Check {
 	var checks []provider.Check
-	cli, err := provider.FindCLI(a, p.ID(), "agy")
-	if err != nil {
-		checks = append(checks, provider.Check{Name: "cli", Detail: err.Error()})
-		return checks
-	}
-	env := provider.Env(cli, envFor(a)...)
-	res, rerr := provider.Run(ctx, 30*time.Second, os.TempDir(), env, cli, "--version")
-	ok := rerr == nil && res.ExitCode == 0
-	detail := cli
-	if res != nil {
-		detail += " " + provider.Clean(res.Stdout)
-	}
-	checks = append(checks, provider.Check{Name: "cli", OK: ok, Detail: detail})
+	cli, cliChk, ok := provider.CheckCLI(ctx, a, p.ID(), "agy", envFor(a))
+	checks = append(checks, cliChk)
 	if !ok {
 		return checks
 	}
+	env := provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...)
 
 	lres, lerr := provider.Run(ctx, probeTimeout, os.TempDir(), env, cli, "login", "--status")
 	if lerr != nil || lres.ExitCode != 0 {
@@ -515,7 +553,7 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 	checks = append(checks, provider.Check{Name: "login", OK: true, Detail: provider.Clean(lres.Stdout)})
 
 	alias := provider.Model(p, a)
-	if resolved, merr := resolveModel(ctx, a, cli, alias); merr != nil {
+	if resolved, merr := resolveModel(ctx, a, cli, alias, false); merr != nil {
 		checks = append(checks, provider.Check{Name: "model", Detail: merr.Error()})
 	} else {
 		d := resolved
@@ -529,14 +567,10 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 	if uerr != nil {
 		checks = append(checks, provider.Check{Name: "usage", Detail: uerr.Error()})
 	} else {
-		reset := "-"
-		if !u.Session.ResetsAt.IsZero() {
-			reset = u.Session.ResetsAt.UTC().Format("2006-01-02 15:04 UTC")
-		}
 		checks = append(checks, provider.Check{
 			Name:   "usage",
 			OK:     true,
-			Detail: fmt.Sprintf("%s %.1f%% used, resets %s", u.Session.Name, u.Session.UsedPercent, reset),
+			Detail: fmt.Sprintf("%s %.1f%% used, resets %s", u.Session.Name, u.Session.UsedPercent, provider.FormatResetTime(u.Session.ResetsAt)),
 		})
 	}
 	return checks

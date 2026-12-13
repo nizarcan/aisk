@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -80,28 +81,51 @@ func (macKeychain) Read(service, acct string) ([]byte, error) {
 	return bytes.TrimSpace(out), nil
 }
 
-// securityLineMax stays under the line length security -i accepts; longer
-// lines are cut silently.
+// securityLineMax stays under the 4096-byte line buffer security -i uses;
+// longer lines are cut silently.
 const securityLineMax = 4000
 
-// Write adds or replaces an item, the way Claude Code does. The secret goes
-// over stdin to `security -i` so it never appears in the process list,
-// unless it is too long for one line. security -i exits 0 even when the
-// command fails, so the item is read back.
+// buildSecurityWriteLine builds a `security -i` stdin command that stores
+// secret without ever exposing it on the command line (argv / ps).
+// It compacts JSON secrets first, prefers hex (-X) when it fits, and falls
+// back to single-quoted raw (-w) for larger printable JSON payloads.
+func buildSecurityWriteLine(service, acct string, secret []byte) (string, error) {
+	if strings.ContainsAny(acct+service, "\"'\\\n\r\x00") {
+		return "", fmt.Errorf("Keychain write %q: unsafe characters in service or account name", service)
+	}
+	payload := bytes.TrimSpace(secret)
+	var compact bytes.Buffer
+	if json.Compact(&compact, payload) == nil && compact.Len() < len(payload) {
+		payload = compact.Bytes()
+	}
+	h := hex.EncodeToString(payload)
+	hexLine := fmt.Sprintf("add-generic-password -U -a \"%s\" -s \"%s\" -X \"%s\"\n", acct, service, h)
+	if len(hexLine) < securityLineMax {
+		return hexLine, nil
+	}
+	// Raw single-quoted value halves the size compared to hex encoding.
+	if !strings.ContainsAny(string(payload), "'\n\r\x00") {
+		rawLine := fmt.Sprintf("add-generic-password -U -a '%s' -s '%s' -w '%s'\n", acct, service, string(payload))
+		if len(rawLine) < securityLineMax {
+			return rawLine, nil
+		}
+	}
+	return "", fmt.Errorf("Keychain write %q: secret (%d bytes) exceeds safe stdin limit for security -i", service, len(payload))
+}
+
+// Write adds or replaces an item, the way Claude Code does. The secret always
+// goes over stdin to `security -i` so it never appears in the process list.
+// security -i exits 0 even when the command fails, so the item is read back.
 func (m macKeychain) Write(service, acct string, secret []byte) error {
 	if acct == "" {
 		return errors.New("Keychain write: unknown user")
 	}
-	h := hex.EncodeToString(secret)
-	line := fmt.Sprintf("add-generic-password -U -a \"%s\" -s \"%s\" -X \"%s\"\n", acct, service, h)
-	var cmd *exec.Cmd
-	var cancel context.CancelFunc
-	if len(line) < securityLineMax && !strings.ContainsAny(acct+service, "\"\\\n") {
-		cmd, cancel = securityCmd("-i")
-		cmd.Stdin = strings.NewReader(line)
-	} else {
-		cmd, cancel = securityCmd("add-generic-password", "-U", "-a", acct, "-s", service, "-X", h)
+	line, err := buildSecurityWriteLine(service, acct, secret)
+	if err != nil {
+		return err
 	}
+	cmd, cancel := securityCmd("-i")
+	cmd.Stdin = strings.NewReader(line)
 	defer cancel()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("Keychain write %q: %v: %s", service, err, strings.TrimSpace(string(out)))
@@ -110,7 +134,12 @@ func (m macKeychain) Write(service, acct string, secret []byte) error {
 	if err != nil {
 		return fmt.Errorf("Keychain write %q: reading it back: %v", service, err)
 	}
-	if !bytes.Equal(got, bytes.TrimSpace(secret)) {
+	want := bytes.TrimSpace(secret)
+	var compact bytes.Buffer
+	if json.Compact(&compact, want) == nil && compact.Len() < len(want) {
+		want = compact.Bytes()
+	}
+	if !bytes.Equal(got, want) {
 		return fmt.Errorf("Keychain write %q: stored value differs", service)
 	}
 	return nil
@@ -176,9 +205,10 @@ func (adapter) CopyLogin(from, to *account.Account) (bool, error) {
 	return true, nil
 }
 
-// DropLogin deletes a managed account's Keychain item. Adopted logins
-// belong to the user and are never touched.
+// DropLogin deletes a managed account's Keychain item and clears any cached
+// refresher state. Adopted logins belong to the user and are never touched.
 func (adapter) DropLogin(a *account.Account) error {
+	refreshers.Delete(configDir(a))
 	if kc == nil || a.Adopted {
 		return nil
 	}

@@ -155,18 +155,20 @@ func TestResolveModel(t *testing.T) {
 		"gpt-6.1-terra": "gpt-6.1-terra",
 	}
 	for in, want := range cases {
-		got, err := resolveModel(context.Background(), a, cli, in)
+		got, err := resolveModel(context.Background(), a, cli, in, false)
 		if err != nil || got != want {
 			t.Errorf("%s: got %q, %v; want %q", in, got, err, want)
 		}
 	}
-	if _, err := resolveModel(context.Background(), a, cli, "astra"); err == nil {
+	if _, err := resolveModel(context.Background(), a, cli, "astra", false); err == nil {
 		t.Error("astra: expected an error for an unknown family")
 	}
 }
 
-func TestNewer(t *testing.T) {
-	if !newer([]int{6, 1}, []int{6}) || newer([]int{5, 6}, []int{6}) || !newer([]int{6, 10}, []int{6, 2}) {
+func TestVersionOrdering(t *testing.T) {
+	if provider.CompareVersion([]int{6, 1}, []int{6}) <= 0 ||
+		provider.CompareVersion([]int{5, 6}, []int{6}) >= 0 ||
+		provider.CompareVersion([]int{6, 10}, []int{6, 2}) <= 0 {
 		t.Fatal("version ordering wrong")
 	}
 }

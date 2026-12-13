@@ -18,8 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nizarcan/aisk/internal/account"
@@ -32,6 +32,7 @@ const (
 	defaultUsageURL = "https://chatgpt.com/backend-api/wham/usage"
 	pingTimeout     = 3 * time.Minute
 	tokenSkew       = time.Minute
+	modelCacheTTL   = 6 * time.Hour
 	prompt          = "Reply with one word: hi"
 )
 
@@ -70,6 +71,19 @@ func codexHome(a *account.Account) string {
 		return d
 	}
 	return defaultDir()
+}
+
+var managedDropEnv = []string{
+	"OPENAI_API_KEY",
+	"OPENAI_BASE_URL",
+	"CODEX_API_KEY",
+}
+
+func dropEnvFor(a *account.Account) []string {
+	if !a.Adopted {
+		return managedDropEnv
+	}
+	return nil
 }
 
 func envFor(a *account.Account) []string {
@@ -261,47 +275,52 @@ func version(slug, family string) ([]int, bool) {
 	if !ok || v == "" {
 		return nil, false
 	}
-	var out []int
-	for _, part := range strings.Split(v, ".") {
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return nil, false
-		}
-		out = append(out, n)
-	}
-	return out, true
+	return provider.ParseDottedVersion(v)
 }
 
-func newer(a, b []int) bool {
-	for i := 0; i < len(a) || i < len(b); i++ {
-		var x, y int
-		if i < len(a) {
-			x = a[i]
-		}
-		if i < len(b) {
-			y = b[i]
-		}
-		if x != y {
-			return x > y
-		}
-	}
-	return false
+type cachedModel struct {
+	model string
+	at    time.Time
+}
+
+var (
+	modelCacheMu sync.Mutex
+	modelCache   = map[string]cachedModel{}
+)
+
+func modelCacheKey(a *account.Account, cli, alias string) string {
+	return codexHome(a) + "\x00" + cli + "\x00" + alias
+}
+
+func invalidateModelCache(a *account.Account, cli, alias string) {
+	modelCacheMu.Lock()
+	delete(modelCache, modelCacheKey(a, cli, alias))
+	modelCacheMu.Unlock()
 }
 
 // resolveModel turns a family alias ("luna") into the newest listed,
 // non-retiring "gpt-<version>-<family>" in the account's Codex model
 // catalog, the way Claude Code resolves "haiku". Full model names pass
 // through unchanged. Codex itself rejects bare family names.
-func resolveModel(ctx context.Context, a *account.Account, cli, model string) (string, error) {
+func resolveModel(ctx context.Context, a *account.Account, cli, model string, useCache bool) (string, error) {
 	if !familyRE.MatchString(model) {
 		return model, nil
 	}
-	res, err := provider.Run(ctx, 30*time.Second, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "debug", "models")
+	key := modelCacheKey(a, cli, model)
+	if useCache {
+		modelCacheMu.Lock()
+		c, ok := modelCache[key]
+		modelCacheMu.Unlock()
+		if ok && time.Since(c.at) < modelCacheTTL {
+			return c.model, nil
+		}
+	}
+	res, err := provider.Run(ctx, 30*time.Second, os.TempDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, "debug", "models")
 	if err != nil {
 		return "", fmt.Errorf("resolve model %q: %w", model, err)
 	}
 	var cat catalog
-	if err := json.Unmarshal([]byte(res.Stdout), &cat); err != nil || res.ExitCode != 0 {
+	if err := json.Unmarshal([]byte(provider.Clean(res.Stdout)), &cat); err != nil || res.ExitCode != 0 {
 		return "", fmt.Errorf("resolve model %q: cannot read `codex debug models` (exit %d)", model, res.ExitCode)
 	}
 	best, bestVersion := "", []int(nil)
@@ -310,13 +329,16 @@ func resolveModel(ctx context.Context, a *account.Account, cli, model string) (s
 		if m.Visibility == "hide" || retiring {
 			continue
 		}
-		if v, ok := version(m.Slug, model); ok && (best == "" || newer(v, bestVersion)) {
+		if v, ok := version(m.Slug, model); ok && (best == "" || provider.CompareVersion(v, bestVersion) > 0) {
 			best, bestVersion = m.Slug, v
 		}
 	}
 	if best == "" {
 		return "", fmt.Errorf("no listed Codex model in the %q family", model)
 	}
+	modelCacheMu.Lock()
+	modelCache[key] = cachedModel{model: best, at: time.Now()}
+	modelCacheMu.Unlock()
 	return best, nil
 }
 
@@ -340,12 +362,13 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 	if err := os.MkdirAll(a.WorkDir(), 0o700); err != nil {
 		return nil, err
 	}
-	model, err := resolveModel(ctx, a, cli, provider.Model(p, a))
+	alias := provider.Model(p, a)
+	model, err := resolveModel(ctx, a, cli, alias, true)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	res, err := provider.Run(ctx, pingTimeout, a.WorkDir(), provider.Env(cli, envFor(a)...), cli,
+	res, err := provider.Run(ctx, pingTimeout, a.WorkDir(), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli,
 		"exec",
 		"--ephemeral",
 		"--skip-git-repo-check",
@@ -358,6 +381,7 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 		prompt,
 	)
 	if err != nil {
+		invalidateModelCache(a, cli, alias)
 		return nil, err
 	}
 	var reply, errMsg string
@@ -387,7 +411,11 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 			}
 		}
 	}
+	if serr := sc.Err(); serr != nil && errMsg == "" {
+		errMsg = "reading output: " + serr.Error()
+	}
 	if res.ExitCode != 0 || errMsg != "" || !completed {
+		invalidateModelCache(a, cli, alias)
 		detail := errMsg
 		if detail == "" {
 			detail = provider.Clean(res.Stderr)
@@ -410,7 +438,7 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 	}
 	fmt.Fprintf(opts.Stdout, "Starting Codex login for %s (CODEX_HOME %s)\n", a.ID(), codexHome(a))
 	args := append([]string{"login"}, opts.ExtraArgs...)
-	if err := provider.RunInteractive(ctx, opts, codexHome(a), provider.Env(cli, envFor(a)...), cli, args...); err != nil {
+	if err := provider.RunInteractive(ctx, opts, codexHome(a), provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...), cli, args...); err != nil {
 		return fmt.Errorf("codex login: %w", err)
 	}
 	if _, err := readLogin(a); err != nil {
@@ -421,19 +449,11 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 
 func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Check {
 	var checks []provider.Check
-	cli, err := provider.FindCLI(a, p.ID(), "codex")
-	if err != nil {
-		checks = append(checks, provider.Check{Name: "cli", Detail: err.Error()})
-	} else {
-		res, rerr := provider.Run(ctx, 30*time.Second, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "--version")
-		ok := rerr == nil && res.ExitCode == 0
-		detail := cli
-		if res != nil {
-			detail += " " + provider.Clean(res.Stdout)
-		}
-		checks = append(checks, provider.Check{Name: "cli", OK: ok, Detail: detail})
+	cli, cliChk, ok := provider.CheckCLI(ctx, a, p.ID(), "codex", envFor(a))
+	checks = append(checks, cliChk)
+	if ok {
 		alias := provider.Model(p, a)
-		if model, merr := resolveModel(ctx, a, cli, alias); merr != nil {
+		if model, merr := resolveModel(ctx, a, cli, alias, false); merr != nil {
 			checks = append(checks, provider.Check{Name: "model", Detail: merr.Error()})
 		} else {
 			d := model
@@ -460,12 +480,8 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 	case err != nil:
 		checks = append(checks, provider.Check{Name: "usage", Detail: err.Error()})
 	default:
-		reset := "-"
-		if !u.Session.ResetsAt.IsZero() {
-			reset = u.Session.ResetsAt.UTC().Format("2006-01-02 15:04 UTC")
-		}
 		checks = append(checks, provider.Check{Name: "usage", OK: true,
-			Detail: fmt.Sprintf("five_hour %.0f%% used, resets %s", u.Session.UsedPercent, reset)})
+			Detail: fmt.Sprintf("five_hour %.0f%% used, resets %s", u.Session.UsedPercent, provider.FormatResetTime(u.Session.ResetsAt))})
 	}
 	return checks
 }

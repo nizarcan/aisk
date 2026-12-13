@@ -18,7 +18,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +78,20 @@ func configDir(a *account.Account) string {
 	return filepath.Join(paths.Home(), ".claude")
 }
 
+// managedDropEnv lists parent auth overrides stripped for managed accounts so
+// an ambient API key or token never hijacks or bills a subscription ping.
+var managedDropEnv = []string{
+	"ANTHROPIC_API_KEY",
+	"CLAUDE_CODE_OAUTH_TOKEN",
+}
+
+func dropEnvFor(a *account.Account) []string {
+	if !a.Adopted {
+		return managedDropEnv
+	}
+	return nil
+}
+
 // envFor points the CLI at the account's configuration directory. The
 // default directory is left implicit so Claude Code behaves exactly as it
 // does interactively.
@@ -118,7 +131,9 @@ func readCredentials(a *account.Account) (*credentials, error) {
 	path := filepath.Join(configDir(a), ".credentials.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		err = errors.Unwrap(err)
+		if u := errors.Unwrap(err); u != nil {
+			err = u
+		}
 	} else {
 		var c *credentials
 		if c, err = parseCredentials(raw); err == nil {
@@ -126,9 +141,9 @@ func readCredentials(a *account.Account) (*credentials, error) {
 		}
 	}
 	if kcErr != nil {
-		return nil, fmt.Errorf("%w: %v; %s: %v", provider.ErrNotLoggedIn, kcErr, path, err)
+		return nil, fmt.Errorf("%w: %v; %s: %w", provider.ErrNotLoggedIn, kcErr, path, err)
 	}
-	return nil, fmt.Errorf("%w: %s: %v", provider.ErrNotLoggedIn, path, err)
+	return nil, fmt.Errorf("%w: %s: %w", provider.ErrNotLoggedIn, path, err)
 }
 
 func parseCredentials(raw []byte) (*credentials, error) {
@@ -227,10 +242,8 @@ func (p adapter) runRefresh(ctx context.Context, a *account.Account) error {
 	if err != nil {
 		return err
 	}
-	env := provider.Env(cli, append(envFor(a), "DISABLE_AUTOUPDATER=1")...)
-	env = slices.DeleteFunc(env, func(kv string) bool {
-		return strings.HasPrefix(kv, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")
-	})
+	drop := append([]string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"}, dropEnvFor(a)...)
+	env := provider.EnvFiltered(cli, drop, append(envFor(a), "DISABLE_AUTOUPDATER=1")...)
 	// Not cancelled with the caller (a live read's timeout, say): killing the
 	// CLI mid-renewal could lose the rotated refresh token.
 	res, err := provider.Run(context.WithoutCancel(ctx), refreshTimeout, os.TempDir(), env, cli, "auth", "status", "--text")
@@ -316,7 +329,11 @@ var nonAlnum = regexp.MustCompile(`[^A-Za-z0-9]`)
 // removeProjectDir drops the per-project directory Claude Code creates for
 // the ping working directory (it holds only an empty memory folder).
 func removeProjectDir(a *account.Account) {
-	key := nonAlnum.ReplaceAllString(a.WorkDir(), "-")
+	wd := a.WorkDir()
+	if resolved, err := filepath.EvalSymlinks(wd); err == nil {
+		wd = resolved
+	}
+	key := nonAlnum.ReplaceAllString(wd, "-")
 	target := filepath.Join(configDir(a), "projects", key)
 	if fi, err := os.Stat(target); err == nil && fi.IsDir() {
 		os.RemoveAll(target)
@@ -338,7 +355,7 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 		return nil, err
 	}
 	defer removeProjectDir(a)
-	env := provider.Env(cli, append(envFor(a),
+	env := provider.EnvFiltered(cli, dropEnvFor(a), append(envFor(a),
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 		"DISABLE_AUTOUPDATER=1",
 	)...)
@@ -392,7 +409,7 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 		return err
 	}
 	fmt.Fprintf(opts.Stdout, "Starting Claude Code login for %s (config dir %s)\n", a.ID(), configDir(a))
-	env := provider.Env(cli, envFor(a)...)
+	env := provider.EnvFiltered(cli, dropEnvFor(a), envFor(a)...)
 	if err := provider.RunInteractive(ctx, opts, configDir(a), env, cli, append([]string{"auth", "login"}, opts.ExtraArgs...)...); err != nil {
 		return fmt.Errorf("claude auth login: %w", err)
 	}
@@ -404,18 +421,8 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 
 func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Check {
 	var checks []provider.Check
-	cli, err := provider.FindCLI(a, p.ID(), "claude")
-	if err != nil {
-		checks = append(checks, provider.Check{Name: "cli", Detail: err.Error()})
-	} else {
-		res, rerr := provider.Run(ctx, 30*time.Second, os.TempDir(), provider.Env(cli, envFor(a)...), cli, "--version")
-		ok := rerr == nil && res.ExitCode == 0
-		detail := cli
-		if res != nil {
-			detail += " " + provider.Clean(res.Stdout)
-		}
-		checks = append(checks, provider.Check{Name: "cli", OK: ok, Detail: detail})
-	}
+	_, cliChk, _ := provider.CheckCLI(ctx, a, p.ID(), "claude", envFor(a))
+	checks = append(checks, cliChk)
 	c, err := readCredentials(a)
 	if err != nil {
 		checks = append(checks, provider.Check{Name: "login", Detail: err.Error()})
@@ -434,14 +441,7 @@ func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Chec
 		checks = append(checks, provider.Check{Name: "usage", Detail: err.Error()})
 	default:
 		checks = append(checks, provider.Check{Name: "usage", OK: true,
-			Detail: fmt.Sprintf("five_hour %.1f%% used, resets %s", u.Session.UsedPercent, fmtTime(u.Session.ResetsAt))})
+			Detail: fmt.Sprintf("five_hour %.1f%% used, resets %s", u.Session.UsedPercent, provider.FormatResetTime(u.Session.ResetsAt))})
 	}
 	return checks
-}
-
-func fmtTime(t time.Time) string {
-	if t.IsZero() {
-		return "-"
-	}
-	return t.UTC().Format("2006-01-02 15:04 UTC")
 }
