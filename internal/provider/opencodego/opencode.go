@@ -45,7 +45,6 @@ func (adapter) DisplayName() string { return "OpenCode Go" }
 
 // DefaultModel resolves per ping to the cheapest usable model (models.go).
 func (adapter) DefaultModel() string { return CheapestAlias }
-func (adapter) AdoptHint() string    { return "your normal OpenCode login and background service" }
 
 func (adapter) Params() window.Params {
 	return window.Params{Length: 5 * time.Hour, Grace: time.Minute, Slack: 5 * time.Minute}

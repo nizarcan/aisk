@@ -32,7 +32,6 @@ type fake struct {
 func (f *fake) ID() string           { return "fake" }
 func (f *fake) DisplayName() string  { return "Fake" }
 func (f *fake) DefaultModel() string { return "m" }
-func (f *fake) AdoptHint() string    { return "" }
 func (f *fake) Params() window.Params {
 	return window.Params{Length: 5 * time.Hour, Grace: time.Minute, Slack: 5 * time.Minute}
 }

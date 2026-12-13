@@ -32,7 +32,6 @@ type fakeProv struct {
 func (f *fakeProv) ID() string                                                { return "fake" }
 func (f *fakeProv) DisplayName() string                                       { return "Fake" }
 func (f *fakeProv) DefaultModel() string                                      { return "m" }
-func (f *fakeProv) AdoptHint() string                                         { return "" }
 func (f *fakeProv) Params() window.Params                                     { return window.Params{Length: 5 * time.Hour} }
 func (f *fakeProv) ConfirmAt(p time.Time) time.Time                           { return p }
 func (f *fakeProv) Doctor(context.Context, *account.Account) []provider.Check { return nil }

@@ -12,9 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/nizarcan/aisk/internal/account"
 	"github.com/nizarcan/aisk/internal/paths"
@@ -87,8 +91,6 @@ type Provider interface {
 	// ConfirmAt is when, after a ping at pingAt, a re-probe can tell a
 	// running window from a projection.
 	ConfirmAt(pingAt time.Time) time.Time
-	// AdoptHint describes what --adopt uses when no directory is given.
-	AdoptHint() string
 
 	// Login performs (managed) or verifies (adopted) the account's login.
 	Login(ctx context.Context, a *account.Account, opts LoginOptions) error
@@ -128,11 +130,11 @@ func Get(id string) (Provider, error) {
 
 // IDs lists registered providers.
 func IDs() []string {
-	var ids []string
+	ids := make([]string, 0, len(registry))
 	for id := range registry {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return ids
 }
 
@@ -186,23 +188,88 @@ func FindCLI(a *account.Account, providerID, name string) (string, error) {
 	return "", fmt.Errorf("%s CLI not found in PATH or the usual install locations", name)
 }
 
-// Env builds a child environment: the current one, a PATH that includes the
-// CLI's directory and the usual install locations, plus extra variables.
+// Env builds a child environment: the current one, a deduplicated PATH that
+// includes the CLI's directory and the usual install locations, plus extra
+// variables (overriding any existing keys with the same name).
 func Env(cli string, extra ...string) []string {
-	var env []string
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "PATH=") {
-			env = append(env, kv)
+	return EnvFiltered(cli, nil, extra...)
+}
+
+// EnvFiltered builds a child environment like Env, additionally stripping any
+// variables whose names appear in drop (used to isolate managed accounts from
+// parent API-key or token overrides).
+func EnvFiltered(cli string, drop []string, extra ...string) []string {
+	skip := make(map[string]struct{}, len(drop)+len(extra)+1)
+	skip["PATH"] = struct{}{}
+	for _, k := range drop {
+		skip[k] = struct{}{}
+	}
+	for _, kv := range extra {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			skip[k] = struct{}{}
 		}
 	}
-	parts := []string{filepath.Dir(cli)}
-	if cur := os.Getenv("PATH"); cur != "" {
-		parts = append(parts, cur)
+
+	orig := os.Environ()
+	env := make([]string, 0, len(orig)+len(extra)+1)
+	for _, kv := range orig {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, blocked := skip[k]; blocked {
+			continue
+		}
+		env = append(env, kv)
 	}
-	parts = append(parts, searchPath()...)
-	env = append(env, "PATH="+strings.Join(parts, ":"))
+
+	var pathParts []string
+	seenPath := map[string]struct{}{}
+	addPath := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, ok := seenPath[p]; ok {
+			return
+		}
+		seenPath[p] = struct{}{}
+		pathParts = append(pathParts, p)
+	}
+	if cli != "" {
+		addPath(filepath.Dir(cli))
+	}
+	for p := range strings.SplitSeq(os.Getenv("PATH"), string(os.PathListSeparator)) {
+		addPath(p)
+	}
+	for _, d := range searchPath() {
+		addPath(d)
+	}
+	env = append(env, "PATH="+strings.Join(pathParts, string(os.PathListSeparator)))
 	return append(env, extra...)
 }
+
+// maxOutputBytes bounds captured stdout and stderr per Run call so a runaway
+// CLI cannot exhaust memory.
+const maxOutputBytes = 4 << 20
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if rem := l.limit - l.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		l.buf.Write(p)
+	}
+	// Report full write so the child process does not receive EPIPE.
+	return n, nil
+}
+
+func (l *limitedBuffer) String() string { return l.buf.String() }
 
 // RunResult is a finished command.
 type RunResult struct {
@@ -210,20 +277,37 @@ type RunResult struct {
 	ExitCode       int
 }
 
-// Run executes a command with a timeout, capturing output.
+// Run executes a command with a timeout in its own process group, capturing
+// bounded stdout and stderr. On timeout or cancellation the entire process
+// group is killed so spawned helper processes are not orphaned.
 func Run(ctx context.Context, timeout time.Duration, dir string, env []string, name string, args ...string) (*RunResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := exec.CommandContext(runCtx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.Stdin = nil
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		// Kill the entire process group; fall back to the single PID on ESRCH.
+		if err := unix.Kill(-cmd.Process.Pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	out := &limitedBuffer{limit: maxOutputBytes}
+	errb := &limitedBuffer{limit: maxOutputBytes}
+	cmd.Stdout, cmd.Stderr = out, errb
 	cmd.WaitDelay = 5 * time.Second
 	err := cmd.Run()
 	res := &RunResult{Stdout: out.String(), Stderr: errb.String()}
-	if ctx.Err() == context.DeadlineExceeded {
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		return res, fmt.Errorf("%s timed out after %s", filepath.Base(name), timeout)
 	}
 	var ee *exec.ExitError
@@ -235,6 +319,71 @@ func Run(ctx context.Context, timeout time.Duration, dir string, env []string, n
 		return res, err
 	}
 	return res, nil
+}
+
+// CheckCLI resolves a provider CLI and verifies `<cli> --version` for doctor.
+func CheckCLI(ctx context.Context, a *account.Account, providerID, name string, envExtra []string) (string, Check, bool) {
+	cli, err := FindCLI(a, providerID, name)
+	if err != nil {
+		return "", Check{Name: "cli", Detail: err.Error()}, false
+	}
+	res, rerr := Run(ctx, 30*time.Second, os.TempDir(), Env(cli, envExtra...), cli, "--version")
+	ok := rerr == nil && res.ExitCode == 0
+	detail := cli
+	if res != nil {
+		if v := Clean(res.Stdout); v != "" {
+			detail += " " + v
+		}
+	}
+	if !ok && rerr != nil {
+		detail += " (" + rerr.Error() + ")"
+	}
+	return cli, Check{Name: "cli", OK: ok, Detail: detail}, ok
+}
+
+// FormatResetTime formats a window reset timestamp for doctor checks.
+func FormatResetTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.UTC().Format("2006-01-02 15:04 UTC")
+}
+
+// ParseDottedVersion parses a dotted integer version such as "6.2" or "4".
+func ParseDottedVersion(s string) ([]int, bool) {
+	if s == "" {
+		return nil, false
+	}
+	parts := strings.Split(s, ".")
+	out := make([]int, 0, len(parts))
+	for _, part := range parts {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return nil, false
+		}
+		out = append(out, n)
+	}
+	return out, true
+}
+
+// CompareVersion compares two dotted integer versions, returning -1, 0, or 1.
+func CompareVersion(a, b []int) int {
+	for i := 0; i < len(a) || i < len(b); i++ {
+		var x, y int
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if x != y {
+			if x > y {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
 }
 
 // RunInteractive runs a command attached to the given terminal streams.
@@ -265,7 +414,7 @@ func ParseTime(s string) time.Time {
 	if s == "" {
 		return time.Time{}
 	}
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999Z07:00", "2006-01-02T15:04:05.999999999"} {
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999"} {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t
 		}

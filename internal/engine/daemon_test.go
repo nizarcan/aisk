@@ -169,7 +169,6 @@ type daemonTestProv struct {
 func (d *daemonTestProv) ID() string           { return d.id }
 func (d *daemonTestProv) DisplayName() string  { return "DaemonTest" }
 func (d *daemonTestProv) DefaultModel() string { return "m" }
-func (d *daemonTestProv) AdoptHint() string    { return "" }
 func (d *daemonTestProv) Params() window.Params {
 	return window.Params{Length: 5 * time.Hour, Grace: time.Minute}
 }

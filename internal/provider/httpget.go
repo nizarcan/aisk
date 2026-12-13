@@ -14,6 +14,9 @@ var UserAgent = "aisk/dev"
 
 var httpClient = &http.Client{Timeout: 20 * time.Second}
 
+// HTTPClient returns the shared HTTP client used by provider adapters.
+func HTTPClient() *http.Client { return httpClient }
+
 // GetJSON fetches url with headers and decodes a JSON object into out.
 func GetJSON(ctx context.Context, url string, headers map[string]string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

@@ -44,7 +44,6 @@ func (adapter) DisplayName() string { return "Codex" }
 
 // DefaultModel is a family alias, resolved per ping (see resolveModel).
 func (adapter) DefaultModel() string { return "luna" }
-func (adapter) AdoptHint() string    { return "~/.codex (the Codex CLI's default login)" }
 
 func (adapter) Params() window.Params {
 	return window.Params{Length: 5 * time.Hour, Grace: time.Minute, Slack: 5 * time.Minute}

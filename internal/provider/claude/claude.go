@@ -46,7 +46,6 @@ func init() { provider.Register(adapter{}) }
 func (adapter) ID() string           { return "claude" }
 func (adapter) DisplayName() string  { return "Claude" }
 func (adapter) DefaultModel() string { return "haiku" }
-func (adapter) AdoptHint() string    { return "~/.claude (Claude Code's default login)" }
 
 // Params: Claude floors reported window ends to the hour, projections
 // included, so an unused window may look up to an hour shorter than five
