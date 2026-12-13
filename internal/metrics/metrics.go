@@ -81,6 +81,7 @@ func Render(e *engine.Engine, version string) string {
 	pingsInBudget := family{name: "aisk_pings_in_budget", typ: typeGauge, help: "Unconfirmed pings in the current budget period."}
 	budgetExhausted := family{name: "aisk_ping_budget_exhausted", typ: typeGauge, help: "1 while the ping budget blocks further pings."}
 	nextCheck := family{name: "aisk_next_check_timestamp_seconds", typ: typeGauge, help: "When the account is checked next."}
+	nextPing := family{name: "aisk_next_ping_timestamp_seconds", typ: typeGauge, help: "When the next keepalive ping is planned (accounting for active hours)."}
 	loginExpires := family{name: "aisk_login_expires_timestamp_seconds", typ: typeGauge, help: "When the login ends and a fresh login is needed (only for providers that publish it)."}
 	tokenExpires := family{name: "aisk_token_expires_timestamp_seconds", typ: typeGauge, help: "When the short-lived access token expires (renewed automatically by the provider CLI)."}
 	subUntil := family{name: "aisk_subscription_active_until_timestamp_seconds", typ: typeGauge, help: "Subscription paid-through date carried by the login, as of its last token renewal."}
@@ -145,6 +146,9 @@ func Render(e *engine.Engine, version string) string {
 		if !st.NextCheck.IsZero() {
 			nextCheck.add(l, ts(st.NextCheck))
 		}
+		if !st.NextPing.IsZero() {
+			nextPing.add(l, ts(st.NextPing))
+		}
 		if s.Usage != nil {
 			usageChecked.add(l, ts(s.UsageAt))
 			for w := range s.Usage.All() {
@@ -186,7 +190,7 @@ func Render(e *engine.Engine, version string) string {
 	fams := []*family{
 		&buildInfo, &hbFam, &acctInfo, &paused,
 		&probeOK, &lastProbeOK, &pingOK, &lastPing, &lastPingOK,
-		&winResets, &winUsed, &winConfirmed, &pingsInBudget, &budgetExhausted, &nextCheck,
+		&winResets, &winUsed, &winConfirmed, &pingsInBudget, &budgetExhausted, &nextCheck, &nextPing,
 		&loginExpires, &tokenExpires, &subUntil,
 		&usageChecked, &usageUsed, &usageResets, &usageLimited,
 		&probesTotal, &pingsTotal, &refreshesTotal, &pingCostTotal,

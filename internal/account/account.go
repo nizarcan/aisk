@@ -23,6 +23,7 @@ import (
 
 	"github.com/nizarcan/aisk/internal/fsutil"
 	"github.com/nizarcan/aisk/internal/paths"
+	"github.com/nizarcan/aisk/internal/window"
 )
 
 // Account is one subscription login of one provider.
@@ -37,8 +38,11 @@ type Account struct {
 	// CLI's own default location.
 	ConfigDir string `json:"config_dir,omitempty"`
 	// CLI overrides the provider CLI binary for this account.
-	CLI       string    `json:"cli,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	CLI string `json:"cli,omitempty"`
+	// ActiveHours optionally overrides the global active_hours schedule for
+	// this account.
+	ActiveHours *window.ActiveHours `json:"active_hours,omitempty"`
+	CreatedAt   time.Time           `json:"created_at"`
 
 	dir string
 }

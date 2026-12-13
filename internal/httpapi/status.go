@@ -218,6 +218,7 @@ type accountStatus struct {
 		ConfirmAt   time.Time `json:"confirm_check_at,omitzero"`
 	} `json:"window"`
 	NextCheck time.Time `json:"next_check,omitzero"`
+	NextPing  time.Time `json:"next_ping,omitzero"`
 
 	Probe struct {
 		// OK is null until the first usage check.
@@ -268,6 +269,7 @@ func toStatus(sn engine.Snapshot, now time.Time) (accountStatus, healthLevel) {
 		out.Window.ConfirmAt = st.Pending.CheckAt
 	}
 	out.NextCheck = st.NextCheck
+	out.NextPing = st.NextPing
 	if st.ProbeKnown {
 		ok := st.ProbeOK
 		out.Probe.OK = &ok

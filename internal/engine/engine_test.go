@@ -365,3 +365,55 @@ func TestUsageKeptAndLiveReadsWin(t *testing.T) {
 		t.Fatal("busy flag left set after Step")
 	}
 }
+
+func TestActiveHoursPolicySkipsAndResumes(t *testing.T) {
+	t.Setenv("AISK_HOME", t.TempDir())
+	a := &account.Account{Provider: "fake", Name: "sched", CreatedAt: time.Now()}
+	if err := a.Save(); err != nil {
+		t.Fatal(err)
+	}
+	// 03:00 UTC is outside 07:00-22:00 UTC.
+	clock := time.Date(2026, 12, 7, 3, 0, 0, 0, time.UTC)
+	e := New(Options{
+		Now:         func() time.Time { return clock },
+		ActiveHours: window.ActiveHours{From: "07:00", To: "22:00", Timezone: "UTC"},
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	f := &fake{t: t, clock: &clock, anchors: true}
+
+	d, st := step(t, e, a, f, &clock)
+	if f.pings != 0 || st.Reason != state.ReasonOutsideActiveHours || d != 4*time.Hour {
+		t.Fatalf("outside hours: pings=%d reason=%q d=%s", f.pings, st.Reason, d)
+	}
+	wantNext := time.Date(2026, 12, 7, 7, 0, 0, 0, time.UTC)
+	if !st.NextPing.Equal(wantNext) {
+		t.Fatalf("NextPing = %s, want %s", st.NextPing, wantNext)
+	}
+
+	// Manual --force must still ping outside active hours.
+	if _, err := e.Step(context.Background(), a, f, true); err != nil {
+		t.Fatal(err)
+	}
+	if f.pings != 1 {
+		t.Fatalf("force ping outside hours: pings=%d, want 1", f.pings)
+	}
+
+	// Reset and advance into active hours: normal step pings.
+	f.resets = time.Time{}
+	clock = wantNext
+	_, st = step(t, e, a, f, &clock)
+	if f.pings != 2 || st.Reason != state.ReasonConfirming {
+		t.Fatalf("inside hours: pings=%d reason=%q", f.pings, st.Reason)
+	}
+}
+
+func TestBoundaryJitterAppliedWithinBounds(t *testing.T) {
+	e, a, clock := setup(t)
+	e.opts.MaxJitter = 30 * time.Second
+	f := &fake{t: t, clock: clock, resets: clock.Add(2 * time.Hour), used: 20}
+	d, _ := step(t, e, a, f, clock)
+	base := 2*time.Hour + time.Minute
+	if d < base || d >= base+30*time.Second {
+		t.Fatalf("jittered wait %s outside [%s, %s)", d, base, base+30*time.Second)
+	}
+}

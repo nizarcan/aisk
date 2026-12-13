@@ -24,15 +24,16 @@ var ErrCorrupt = errors.New("corrupt state file")
 
 // Engine state reasons stored in State.Reason.
 const (
-	ReasonPaused            = "paused"
-	ReasonConfirming        = "confirming"
-	ReasonBudgetExhausted   = "ping budget exhausted"
-	ReasonProbeFailing      = "usage check failing"
-	ReasonPingFailing       = "ping failing"
-	ReasonNoWindowAfterPing = "no window after ping"
-	ReasonTokenExpired      = "token-expired"
-	ReasonUnconfirmed       = "unconfirmed"
-	ReasonForced            = "forced"
+	ReasonPaused             = "paused"
+	ReasonOutsideActiveHours = "outside active hours"
+	ReasonConfirming         = "confirming"
+	ReasonBudgetExhausted    = "ping budget exhausted"
+	ReasonProbeFailing       = "usage check failing"
+	ReasonPingFailing        = "ping failing"
+	ReasonNoWindowAfterPing  = "no window after ping"
+	ReasonTokenExpired       = "token-expired"
+	ReasonUnconfirmed        = "unconfirmed"
+	ReasonForced             = "forced"
 )
 
 // Pending is a ping whose window has not been confirmed yet.
@@ -75,6 +76,7 @@ type State struct {
 	UsageAt time.Time     `json:"usage_at,omitzero"`
 
 	NextCheck time.Time `json:"next_check,omitzero"`
+	NextPing  time.Time `json:"next_ping,omitzero"`
 	Reason    string    `json:"reason,omitempty"`
 }
 

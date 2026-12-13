@@ -340,6 +340,9 @@ func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
 		fmt.Fprintf(tw, "  confirming\tre-check %s\n", fmtWhen(st.Pending.CheckAt))
 	}
 	fmt.Fprintf(tw, "  next check\t%s\n", fmtWhen(st.NextCheck))
+	if !st.NextPing.IsZero() && !st.NextPing.Equal(st.NextCheck) {
+		fmt.Fprintf(tw, "  next ping\t%s\n", fmtWhen(st.NextPing))
+	}
 	if perr == nil {
 		fmt.Fprintf(tw, "  login\t%s\n", describeLogin(p, acct))
 	}
@@ -416,7 +419,11 @@ func (a *app) ping(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	eng := engine.New(engine.Options{MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow, Logger: newLogger(a.cfg, a.stderr, true)})
+	eng := engine.New(engine.Options{
+		MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow,
+		ActiveHours:       a.cfg.Engine.ActiveHours,
+		Logger:            newLogger(a.cfg, a.stderr, true),
+	})
 	res, err := eng.Step(ctx, acct, p, *force)
 	if err != nil {
 		return err
@@ -656,6 +663,8 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 	var srv *httpapi.Server
 	eng := engine.New(engine.Options{
 		MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow,
+		MaxJitter:         a.cfg.Engine.Jitter.Duration,
+		ActiveHours:       a.cfg.Engine.ActiveHours,
 		Logger:            log,
 		OnUpdate:          triggerTextfile,
 		OnForget: func(id string) {

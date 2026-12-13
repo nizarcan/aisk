@@ -11,6 +11,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/nizarcan/aisk/internal/paths"
+	"github.com/nizarcan/aisk/internal/window"
 )
 
 // Duration is a time.Duration written as a string ("90s", "5m").
@@ -56,6 +57,11 @@ const (
 type Config struct {
 	Engine struct {
 		MaxPingsPerWindow int `toml:"max_pings_per_window"`
+		// Jitter adds up to [0, Jitter) past window boundaries so aligned
+		// accounts do not stampede providers simultaneously ("0s" disables).
+		Jitter Duration `toml:"jitter"`
+		// ActiveHours restricts when keepalive pings may fire (empty = always).
+		ActiveHours window.ActiveHours `toml:"active_hours"`
 	} `toml:"engine"`
 	HTTP    HTTP `toml:"http"`
 	Metrics struct {
@@ -80,6 +86,7 @@ type Config struct {
 func Load(path string) (*Config, error) {
 	c := &Config{}
 	c.Engine.MaxPingsPerWindow = 3
+	c.Engine.Jitter.Duration = 15 * time.Second
 	c.Metrics.Interval.Duration = 30 * time.Second
 	c.HTTP.Host, c.HTTP.Port = DefaultHTTPHost, DefaultHTTPPort
 	c.HTTP.MinInterval.Duration = 10 * time.Second
@@ -99,6 +106,12 @@ func Load(path string) (*Config, error) {
 	}
 	if c.Engine.MaxPingsPerWindow <= 0 {
 		return nil, fmt.Errorf("%s: engine.max_pings_per_window must be positive", path)
+	}
+	if c.Engine.Jitter.Duration < 0 || c.Engine.Jitter.Duration > 5*time.Minute {
+		return nil, fmt.Errorf("%s: engine.jitter must be between 0s and 5m", path)
+	}
+	if err := c.Engine.ActiveHours.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: engine.%w", path, err)
 	}
 	if c.Metrics.Interval.Duration < 5*time.Second {
 		c.Metrics.Interval.Duration = 5 * time.Second

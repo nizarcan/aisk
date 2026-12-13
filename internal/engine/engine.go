@@ -49,6 +49,9 @@ type Options struct {
 	// MaxJitter adds up to [0, MaxJitter) to scheduled window-boundary sleeps
 	// so aligned accounts do not stampede providers simultaneously.
 	MaxJitter time.Duration
+	// ActiveHours restricts when keepalive pings may fire (overridden per
+	// account by Account.ActiveHours).
+	ActiveHours window.ActiveHours
 	// RescanInterval controls how often Run rescans the account registry
 	// (default 1m).
 	RescanInterval time.Duration
@@ -490,6 +493,32 @@ type stepOutcome struct {
 	canceled bool
 }
 
+func (e *Engine) policyFor(a *account.Account) window.ActiveHours {
+	if a.ActiveHours != nil {
+		return *a.ActiveHours
+	}
+	return e.opts.ActiveHours
+}
+
+func (e *Engine) nextPingAt(a *account.Account, target time.Time, log *slog.Logger) time.Time {
+	if target.IsZero() {
+		return time.Time{}
+	}
+	pol := e.policyFor(a)
+	if !pol.Enabled() {
+		return target
+	}
+	allowed, next, err := pol.NextAllowed(target)
+	if err != nil {
+		log.Warn("invalid active_hours policy; ignoring", "err", err)
+		return target
+	}
+	if !allowed {
+		return next
+	}
+	return target
+}
+
 func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provider, st *state.State, force bool) stepOutcome {
 	log := e.opts.Logger.With("account", a.ID())
 	params := p.Params()
@@ -499,6 +528,7 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 
 	if state.Paused(a) && !force {
 		st.Reason = state.ReasonPaused
+		st.NextPing = time.Time{}
 		return stepOutcome{wait: pausedRetry}
 	}
 
@@ -576,6 +606,7 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 
 	if !dec.Due && !force {
 		st.Reason = string(dec.Reason)
+		st.NextPing = e.nextPingAt(a, dec.NextAt, log)
 		wait := dec.NextAt
 		if st.Pending != nil {
 			wait = earliest(wait, st.Pending.CheckAt)
@@ -586,17 +617,38 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		log.Info("manual ping while a window is running", "resets_at", dec.ResetsAt)
 	}
 
+	// Active-hours scheduling policy: skip pinging outside allowed hours
+	// (manual --force still pings immediately).
+	if !force {
+		pol := e.policyFor(a)
+		if pol.Enabled() {
+			allowed, nextAt, perr := pol.NextAllowed(now)
+			if perr != nil {
+				log.Warn("invalid active_hours policy; ignoring", "err", perr)
+			} else if !allowed {
+				if prevReason != state.ReasonOutsideActiveHours {
+					log.Info("skipping ping outside active hours", "next_ping", nextAt.UTC().Format(time.RFC3339))
+				}
+				st.Reason = state.ReasonOutsideActiveHours
+				st.NextPing = nextAt
+				return stepOutcome{wait: nextAt.Sub(now)}
+			}
+		}
+	}
+
 	// Ping budget: never more than MaxPingsPerWindow unconfirmed pings per
 	// window length, whatever the provider reports.
 	if st.BudgetStart.IsZero() || now.Sub(st.BudgetStart) >= params.Length {
 		st.BudgetStart, st.PingsInBudget = now, 0
 	}
 	if st.PingsInBudget >= e.opts.MaxPingsPerWindow && !force {
+		budgetReset := st.BudgetStart.Add(params.Length)
 		if prevReason != state.ReasonBudgetExhausted {
-			log.Error("ping budget exhausted; not pinging until it resets", "pings", st.PingsInBudget, "resets_at", st.BudgetStart.Add(params.Length))
+			log.Error("ping budget exhausted; not pinging until it resets", "pings", st.PingsInBudget, "resets_at", budgetReset)
 		}
 		st.Reason = state.ReasonBudgetExhausted
-		return stepOutcome{wait: min(budgetRetry, st.BudgetStart.Add(params.Length).Sub(now))}
+		st.NextPing = e.nextPingAt(a, budgetReset, log)
+		return stepOutcome{wait: min(budgetRetry, budgetReset.Sub(now))}
 	}
 
 	st.Reason = string(dec.Reason)
@@ -767,10 +819,13 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 		}
 		e.confirm(st, resets, now, why, log)
 		st.Reason = string(window.ReasonActive)
-		return stepOutcome{wait: resets.Add(params.Grace).Sub(now), jitter: true, pinged: true}
+		nextBoundary := resets.Add(params.Grace)
+		st.NextPing = e.nextPingAt(a, nextBoundary, log)
+		return stepOutcome{wait: nextBoundary.Sub(now), jitter: true, pinged: true}
 	}
 	st.Pending = &state.Pending{PingAt: pingAt, ResetsAt: resets, CheckAt: p.ConfirmAt(pingAt)}
 	st.Reason = state.ReasonConfirming
+	st.NextPing = e.nextPingAt(a, resets.Add(params.Grace), log)
 	log.Info("waiting to confirm the new window", "resets_at", resets, "check_at", st.Pending.CheckAt)
 	return stepOutcome{wait: earliest(resets.Add(params.Grace), st.Pending.CheckAt).Sub(now), pinged: true}
 }
