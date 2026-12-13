@@ -110,13 +110,16 @@ account, or the provider's own login (`claude auth login`) for an adopted one.
 ## Running
 
 ```bash
-aisk status                 # live usage per account, state, next check, last ping
-aisk ping claude:work       # one check/act cycle now
-aisk ping claude:work --force   # ping even while a window is running
-aisk pause claude:work      # stop pinging (aisk resume to undo)
-aisk doctor                 # CLI, login and usage endpoint checks, no ping
-aisk run                    # the daemon (keepalive only)
+aisk status [--json]            # live usage per account, state, next check, last ping
+aisk accounts [--json]          # list registered accounts
+aisk ping claude:work           # one check/act cycle now
+aisk ping claude:work --dry-run # check usage and show what would happen, without pinging
+aisk ping claude:work --force   # ping even while a window is running or outside active hours
+aisk pause claude:work          # stop pinging (aisk resume to undo)
+aisk doctor [--json]            # CLI, login and usage endpoint checks, no ping
+aisk run                        # the daemon (keepalive only)
 aisk run --http -p 9878 --live-usage   # plus the HTTP status server
+aisk completion zsh             # print bash, zsh, or fish shell completions
 ```
 
 As a systemd user service:
@@ -128,9 +131,10 @@ loginctl enable-linger "$USER"
 journalctl --user -u aisk -f
 ```
 
-The daemon rescans accounts every minute, so `aisk login` and `aisk remove`
-take effect without a restart. Pause, resume and manual pings are picked up
-within 30 seconds. Only one daemon can run per state directory.
+CLI commands (`login`, `remove`, `rename`, `pause`, `resume`, `ping`) wake a
+running daemon immediately over its control socket (`$STATE_DIR/aisk.sock`);
+`SIGHUP` also triggers an immediate rescan, and periodic rescans act as a
+fallback. Only one daemon can run per state directory.
 
 ## How it decides
 
@@ -203,8 +207,11 @@ Live usage details:
 - Live reads update what `/status` and `/metrics` show, never the keepalive
   decisions.
 - The usage endpoints are undocumented; a dashboard polling every few
-  seconds sends that many authenticated requests per account. aisk warns when
-  live usage listens on a non-loopback address.
+  seconds sends that many authenticated requests per account. When listening
+  on loopback without auth, non-loopback `Host` headers are rejected to
+  prevent DNS rebinding. For non-loopback binds, configure `[http] auth_token`
+  or `auth_token_file` (required as `Authorization: Bearer <token>` on all
+  endpoints except `/livez`).
 
 For `brew services` or a unit you do not want to edit, set `[http] enabled =
 true` (and `live_usage`) in the config instead of passing flags. The old
@@ -227,7 +234,10 @@ Served on `/metrics` (with `--http`) and/or written to `[metrics] textfile`
 | `aisk_window_resets_timestamp_seconds`, `aisk_window_used_percent` | current session window |
 | `aisk_window_confirmed` | 1 when the window is confirmed as anchored |
 | `aisk_pings_in_budget`, `aisk_ping_budget_exhausted` | guardrail state |
-| `aisk_next_check_timestamp_seconds` | next scheduled check |
+| `aisk_next_check_timestamp_seconds`, `aisk_next_ping_timestamp_seconds` | next scheduled check and next planned ping (accounting for `active_hours`) |
+| `aisk_probes_total{outcome}`, `aisk_pings_total{outcome}`, `aisk_token_refreshes_total{outcome}` | process-lifetime operation counters (`ok`, `error`, `token_expired`) |
+| `aisk_ping_cost_usd_total` | cumulative API-equivalent ping cost reported by provider CLIs |
+| `aisk_last_probe_duration_seconds`, `aisk_last_ping_duration_seconds` | duration of the last probe and ping |
 | `aisk_login_expires_timestamp_seconds` | when a fresh login is needed (providers that publish it) |
 | `aisk_token_expires_timestamp_seconds` | short-lived access token expiry (renewed automatically) |
 | `aisk_subscription_active_until_timestamp_seconds` | subscription paid-through date carried by the login |

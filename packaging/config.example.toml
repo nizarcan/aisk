@@ -6,6 +6,17 @@
 # Never send more than this many unconfirmed pings per 5-hour period,
 # whatever the provider reports.
 max_pings_per_window = 3
+# Random delay up to this duration added past window boundaries so aligned
+# accounts do not stampede providers simultaneously ("0s" disables).
+jitter = "15s"
+
+# Optional scheduling policy: restrict when automatic pings may fire.
+# Omit to keep windows rolling 24/7.
+# [engine.active_hours]
+# from = "07:00"
+# to = "22:00"
+# timezone = "America/New_York"
+# days = ["mon", "tue", "wed", "thu", "fri"]
 
 [http]
 # The status server is off unless enabled here or with `aisk run --http`
@@ -21,6 +32,10 @@ live_usage = false
 min_interval = "10s"
 # Time limit for one live read of one account.
 probe_timeout = "10s"
+# Optional Bearer token required on all HTTP endpoints except /livez.
+# Recommended when listening on a non-loopback address.
+# auth_token = ""
+# auth_token_file = "~/.config/aisk/http.token"
 
 [metrics]
 # node_exporter textfile collector output; empty disables (default).

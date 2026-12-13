@@ -14,8 +14,12 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/aisk run
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
 # Services start with a minimal PATH; include the usual CLI install locations.
 Environment=PATH=%h/.local/bin:%h/.opencode/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 

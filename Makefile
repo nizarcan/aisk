@@ -13,6 +13,7 @@ test:
 lint:
 	@test -z "$$(gofmt -l .)" || (gofmt -l . && echo "run gofmt -w ." && exit 1)
 	go vet ./...
+	GOOS=darwin go vet ./...
 
 dist:
 	rm -rf dist && mkdir -p dist
