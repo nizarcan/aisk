@@ -30,6 +30,7 @@ interval = "30s"
 
 # Provider CLI paths, when they are not on PATH or in the usual locations.
 [cli]
+# antigravity = "/home/linuxbrew/.linuxbrew/bin/agy"
 # claude = "/home/linuxbrew/.linuxbrew/bin/claude"
 # opencode-go = "~/.opencode/bin/opencode"
 # codex = "/home/linuxbrew/.linuxbrew/bin/codex"

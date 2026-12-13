@@ -11,6 +11,7 @@ provider's own CLI, and otherwise stays asleep.
 | Claude (Pro/Max) | `claude` | OAuth usage endpoint (the data behind `/usage`) | `claude -p`, no tools, MCP or session persistence | `haiku` |
 | OpenCode Go | `opencode-go` | Go usage endpoint, read-only Console token | `opencode run` in an archived throwaway session, deleted afterwards | `cheapest` (alias) |
 | Codex (ChatGPT plan) | `codex` | ChatGPT usage endpoint (the data behind `/status`) | `codex exec --ephemeral`, read-only sandbox, low reasoning | `luna` (alias) |
+| Antigravity (Google AI Pro/Ultra) | `antigravity` | `agy usage --json` (5-hour and weekly quota buckets) | `agy -p --sandbox`, throwaway conversation deleted afterwards | `hydrogen` (alias) |
 
 A typical idle account costs three requests per window: a usage check at the
 boundary, the ping, and a confirmation.
@@ -44,6 +45,8 @@ aisk login -p opencode-go -n personal --adopt   # reuse your OpenCode login; ask
 aisk login -p opencode-go -n alt             # separate OpenCode login + usage token
 aisk login -p codex -n personal --adopt      # reuse ~/.codex
 aisk login -p codex -n work -- --device-auth # separate login; args after -- go to `codex login`
+aisk login -p antigravity -n personal --adopt # reuse ~/.gemini (Antigravity CLI)
+aisk login -p antigravity -n work -- --no-browser # separate login; args after -- go to `agy login`
 aisk accounts
 aisk rename claude:work job                  # now claude:job; login, state and pause kept
 aisk remove claude:work [--purge]
@@ -61,6 +64,7 @@ How managed logins are isolated:
 | `claude` | `CLAUDE_CONFIG_DIR=<account>/home` |
 | `opencode-go` | `XDG_{DATA,CONFIG,STATE,CACHE}_HOME` under `<account>/home`, plus `opencode --standalone` (private server, not the shared background service) |
 | `codex` | `CODEX_HOME=<account>/home` |
+| `antigravity` | `HOME=<account>/home`, `XDG_CONFIG_HOME=<account>/home/.config`, `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (never touches the shared OS keyring) |
 
 OpenCode Go additionally needs a **read-only OpenCode Console token** for the
 usage endpoint. `aisk login` prompts for it (hidden input), or takes
@@ -73,7 +77,11 @@ Model aliases keep the cheapest model current without config changes. Claude
 Code resolves `haiku` itself. Codex has no aliases, so aisk resolves a bare
 family name (`luna`, `sol`, ...) on every ping to the newest listed,
 non-retiring `gpt-<version>-<family>` in the account's `codex debug models`
-catalog; `aisk doctor` shows the result (`luna -> gpt-6-luna`).
+catalog; `aisk doctor` shows the result (`luna -> gpt-6-luna`). Antigravity
+similarly resolves a bare Gemini family name (`hydrogen`, `carbon`, `neon`)
+from `agy models` to the newest `gemini-<version>-<family>-low`
+(`hydrogen -> gemini-4-hydrogen-low`); selecting a `claude-*` or `gpt-*`
+model tracks the third-party `3p-5h` window instead of `gemini-5h`.
 
 OpenCode Go defaults to `cheapest`: on every ping aisk takes the opencode-go
 models your installed OpenCode offers (`opencode models`), prices them from
@@ -93,6 +101,7 @@ A full model name is always used as given.
 | `claude` | the refresh token, about four weeks after signing in (the 8-hour access token renews itself) | exact expiry from `refreshTokenExpiresAt` |
 | `codex` | the refresh token, which is opaque; OpenAI publishes no lifetime, and Codex renews the 10-day access token while the login is used (aisk's pings count) | no expiry; access-token expiry and the subscription's paid-through date |
 | `opencode-go` | nothing: a static API key and usage token, valid until revoked | no expiry |
+| `antigravity` | the Google OAuth refresh token (no published expiry); `agy` renews the 1-hour access token automatically on usage checks and pings | no expiry; access-token expiry and plan when stored on disk |
 
 `aisk status` and `aisk doctor` show this per account; `doctor` fails the
 check within three days of a known expiry. Re-run `aisk login` for a managed

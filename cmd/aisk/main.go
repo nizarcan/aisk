@@ -16,6 +16,7 @@ import (
 	"github.com/nizarcan/aisk/internal/config"
 	"github.com/nizarcan/aisk/internal/provider"
 
+	_ "github.com/nizarcan/aisk/internal/provider/antigravity"
 	_ "github.com/nizarcan/aisk/internal/provider/claude"
 	_ "github.com/nizarcan/aisk/internal/provider/codex"
 	_ "github.com/nizarcan/aisk/internal/provider/opencodego"
