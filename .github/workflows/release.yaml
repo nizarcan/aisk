@@ -17,6 +17,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.26.x"
+          check-latest: true
       - run: make lint test
       - run: make dist VERSION=${{ github.ref_name }}
       - name: Publish
