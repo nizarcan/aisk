@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,7 +26,36 @@ import (
 	"github.com/nizarcan/aisk/internal/window"
 )
 
-func configPathHint() string { return paths.ConfigFile() }
+func (a *app) writeJSON(v any) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = a.stdout.Write(append(raw, '\n'))
+	return err
+}
+
+func (a *app) listAccounts() ([]*account.Account, error) {
+	accts, loadErrs, err := account.ListPartial()
+	if err != nil {
+		return nil, err
+	}
+	for _, le := range loadErrs {
+		fmt.Fprintf(a.stderr, "aisk: warning: skipping corrupt account %s: %v\n", le.Dir, le.Err)
+	}
+	return accts, nil
+}
+
+func (a *app) loadState(acct *account.Account) *state.State {
+	st, err := state.Load(acct)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "aisk: warning: %s state: %v\n", acct.ID(), err)
+	}
+	if st == nil {
+		return &state.State{}
+	}
+	return st
+}
 
 func (a *app) login(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
@@ -45,7 +75,7 @@ func (a *app) login(ctx context.Context, args []string) error {
 			break
 		}
 	}
-	pos, err := parse(fs, args)
+	pos, err := a.parse(fs, args)
 	if err != nil {
 		return err
 	}
@@ -152,13 +182,54 @@ func printCheck(a *app, c provider.Check) {
 	fmt.Fprintf(a.stdout, "  [%s] %-12s %s\n", mark, c.Name, c.Detail)
 }
 
+type accountRowJSON struct {
+	ID        string    `json:"id"`
+	Provider  string    `json:"provider"`
+	Name      string    `json:"name"`
+	Mode      string    `json:"mode"`
+	Adopted   bool      `json:"adopted"`
+	Model     string    `json:"model"`
+	Paused    bool      `json:"paused"`
+	State     string    `json:"state"`
+	NextCheck time.Time `json:"next_check,omitzero"`
+	NextPing  time.Time `json:"next_ping,omitzero"`
+}
+
 func (a *app) accounts(args []string) error {
-	if len(args) > 0 {
-		return usagef("accounts takes no arguments")
-	}
-	accts, err := account.List()
+	fs := flag.NewFlagSet("accounts", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	pos, err := a.parse(fs, args)
 	if err != nil {
 		return err
+	}
+	if len(pos) > 0 {
+		return usagef("accounts takes no positional arguments")
+	}
+	accts, err := a.listAccounts()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		rows := make([]accountRowJSON, 0, len(accts))
+		for _, acct := range accts {
+			p, perr := provider.Get(acct.Provider)
+			model := acct.Model
+			if perr == nil {
+				model = provider.Model(p, acct)
+			}
+			st := a.loadState(acct)
+			paused := state.Paused(acct)
+			reason := st.Reason
+			if paused {
+				reason = state.ReasonPaused
+			}
+			rows = append(rows, accountRowJSON{
+				ID: acct.ID(), Provider: acct.Provider, Name: acct.Name,
+				Mode: mode(acct), Adopted: acct.Adopted, Model: model,
+				Paused: paused, State: reason, NextCheck: st.NextCheck, NextPing: st.NextPing,
+			})
+		}
+		return a.writeJSON(rows)
 	}
 	if len(accts) == 0 {
 		fmt.Fprintln(a.stdout, "No accounts. Add one with: aisk login -p <provider> -n <name>")
@@ -172,15 +243,15 @@ func (a *app) accounts(args []string) error {
 		if err == nil {
 			model = provider.Model(p, acct)
 		}
-		st, _ := state.Load(acct)
+		st := a.loadState(acct)
 		reason, next := "-", "-"
-		if st != nil && st.Reason != "" {
+		if st.Reason != "" {
 			reason = st.Reason
 		}
 		if state.Paused(acct) {
-			reason = "paused"
+			reason = state.ReasonPaused
 		}
-		if st != nil && !st.NextCheck.IsZero() {
+		if !st.NextCheck.IsZero() {
 			next = fmtWhen(st.NextCheck)
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", acct.ID(), mode(acct), model, reason, next)
@@ -188,9 +259,9 @@ func (a *app) accounts(args []string) error {
 	return tw.Flush()
 }
 
-func resolve(ids []string) ([]*account.Account, error) {
+func (a *app) resolve(ids []string) ([]*account.Account, error) {
 	if len(ids) == 0 {
-		return account.List()
+		return a.listAccounts()
 	}
 	var out []*account.Account
 	for _, id := range ids {
@@ -241,18 +312,44 @@ type probeResult struct {
 	err   error
 }
 
+type statusEntryJSON struct {
+	ID            string          `json:"id"`
+	Provider      string          `json:"provider"`
+	Name          string          `json:"name"`
+	Mode          string          `json:"mode"`
+	Model         string          `json:"model"`
+	Paused        bool            `json:"paused"`
+	State         string          `json:"state"`
+	WindowEnds    time.Time       `json:"window_resets_at,omitzero"`
+	Confirmed     bool            `json:"window_confirmed"`
+	NextCheck     time.Time       `json:"next_check,omitzero"`
+	NextPing      time.Time       `json:"next_ping,omitzero"`
+	Login         string          `json:"login,omitempty"`
+	UsageError    string          `json:"usage_error,omitempty"`
+	TokenExpired  bool            `json:"token_expired,omitempty"`
+	Windows       []window.Window `json:"windows,omitempty"`
+	Decision      string          `json:"decision,omitempty"`
+	LastPing      time.Time       `json:"last_ping,omitzero"`
+	LastPingOK    *bool           `json:"last_ping_ok,omitempty"`
+	LastPingReply string          `json:"last_ping_detail,omitempty"`
+}
+
 func (a *app) status(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	noProbe := fs.Bool("no-probe", false, "show stored state only, without querying usage endpoints")
-	ids, err := parse(fs, args)
+	asJSON := fs.Bool("json", false, "output JSON")
+	ids, err := a.parse(fs, args)
 	if err != nil {
 		return err
 	}
-	accts, err := resolve(ids)
+	accts, err := a.resolve(ids)
 	if err != nil {
 		return err
 	}
 	if len(accts) == 0 {
+		if *asJSON {
+			return a.writeJSON([]statusEntryJSON{})
+		}
 		fmt.Fprintln(a.stdout, "No accounts. Add one with: aisk login -p <provider> -n <name>")
 		return nil
 	}
@@ -266,14 +363,21 @@ func (a *app) status(ctx context.Context, args []string) error {
 				continue
 			}
 			wg.Add(1)
-			go func() {
+			go func(i int, acct *account.Account, p provider.Provider) {
 				defer wg.Done()
 				pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 				defer cancel()
 				results[i].usage, _, results[i].err = provider.ProbeFresh(pctx, p, acct)
-			}()
+			}(i, acct, p)
 		}
 		wg.Wait()
+	}
+	if *asJSON {
+		entries := make([]statusEntryJSON, 0, len(accts))
+		for i, acct := range accts {
+			entries = append(entries, a.buildStatusJSON(acct, results[i], *noProbe))
+		}
+		return a.writeJSON(entries)
 	}
 	for i, acct := range accts {
 		if i > 0 {
@@ -284,6 +388,59 @@ func (a *app) status(ctx context.Context, args []string) error {
 	return nil
 }
 
+func (a *app) buildStatusJSON(acct *account.Account, pr probeResult, noProbe bool) statusEntryJSON {
+	p, perr := provider.Get(acct.Provider)
+	model := acct.Model
+	if perr == nil {
+		model = provider.Model(p, acct)
+	}
+	st := a.loadState(acct)
+	paused := state.Paused(acct)
+	reason := st.Reason
+	if paused {
+		reason = state.ReasonPaused
+	}
+	entry := statusEntryJSON{
+		ID:         acct.ID(),
+		Provider:   acct.Provider,
+		Name:       acct.Name,
+		Mode:       mode(acct),
+		Model:      model,
+		Paused:     paused,
+		State:      reason,
+		WindowEnds: st.WindowResetsAt,
+		Confirmed:  st.WindowConfirmed,
+		NextCheck:  st.NextCheck,
+		NextPing:   st.NextPing,
+	}
+	if perr == nil {
+		entry.Login = describeLogin(p, acct)
+	}
+	if st.PingKnown {
+		ok := st.PingOK
+		entry.LastPing = st.LastPing
+		entry.LastPingOK = &ok
+		entry.LastPingReply = st.PingDetail
+	}
+	if !noProbe {
+		switch {
+		case errors.Is(pr.err, provider.ErrAuthExpired):
+			entry.TokenExpired = true
+			entry.UsageError = provider.ExpiredDetail(pr.err)
+		case pr.err != nil:
+			entry.UsageError = pr.err.Error()
+		case pr.usage != nil:
+			for w := range pr.usage.All() {
+				entry.Windows = append(entry.Windows, w)
+			}
+			if perr == nil && st.Pending == nil {
+				entry.Decision = window.Decide(pr.usage.Session, time.Now(), p.Params()).String()
+			}
+		}
+	}
+	return entry
+}
+
 func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
 	p, perr := provider.Get(acct.Provider)
 	model := acct.Model
@@ -291,10 +448,7 @@ func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
 	if perr == nil {
 		model, name = provider.Model(p, acct), p.DisplayName()
 	}
-	st, _ := state.Load(acct)
-	if st == nil {
-		st = &state.State{}
-	}
+	st := a.loadState(acct)
 	fmt.Fprintf(a.stdout, "%s  (%s, %s, model %s)\n", acct.ID(), name, mode(acct), model)
 	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
 	switch {
@@ -304,7 +458,7 @@ func (a *app) printStatus(acct *account.Account, pr probeResult, noProbe bool) {
 	case pr.err != nil:
 		fmt.Fprintf(tw, "  usage\tFAILED: %v\n", pr.err)
 	default:
-		for _, w := range append([]window.Window{pr.usage.Session}, pr.usage.Others...) {
+		for w := range pr.usage.All() {
 			used := "-"
 			if w.HasUsed {
 				used = fmt.Sprintf("%.1f%% used", w.UsedPercent)
@@ -404,7 +558,8 @@ func loginCheck(p provider.Provider, acct *account.Account) provider.Check {
 func (a *app) ping(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("ping", flag.ContinueOnError)
 	force := fs.Bool("force", false, "ping even while a window is running")
-	ids, err := parse(fs, args)
+	dryRun := fs.Bool("dry-run", false, "check usage and report whether a ping would run, without pinging")
+	ids, err := a.parse(fs, args)
 	if err != nil {
 		return err
 	}
@@ -418,6 +573,9 @@ func (a *app) ping(ctx context.Context, args []string) error {
 	p, err := provider.Get(acct.Provider)
 	if err != nil {
 		return err
+	}
+	if *dryRun {
+		return a.dryRunPing(ctx, acct, p, *force)
 	}
 	eng := engine.New(engine.Options{
 		MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow,
@@ -434,6 +592,41 @@ func (a *app) ping(ctx context.Context, args []string) error {
 	if res.Pinged && res.PingErr != nil {
 		return fmt.Errorf("ping failed: %w", res.PingErr)
 	}
+	return nil
+}
+
+func (a *app) dryRunPing(ctx context.Context, acct *account.Account, p provider.Provider, force bool) error {
+	now := time.Now()
+	if state.Paused(acct) && !force {
+		fmt.Fprintf(a.stdout, "%s: would skip (paused; use --force to override)\n", acct.ID())
+		return nil
+	}
+	u, _, err := provider.ProbeFresh(ctx, p, acct)
+	if err != nil {
+		if errors.Is(err, provider.ErrAuthExpired) {
+			fmt.Fprintf(a.stdout, "%s: %s\n", acct.ID(), provider.ExpiredDetail(err))
+			return nil
+		}
+		return err
+	}
+	dec := window.Decide(u.Session, now, p.Params())
+	if !dec.Due && !force {
+		fmt.Fprintf(a.stdout, "%s: would sleep (%s; next check %s)\n", acct.ID(), dec, fmtWhen(dec.NextAt))
+		return nil
+	}
+	if !force {
+		pol := a.cfg.Engine.ActiveHours
+		if acct.ActiveHours != nil {
+			pol = *acct.ActiveHours
+		}
+		if pol.Enabled() {
+			if allowed, nextAt, perr := pol.NextAllowed(now); perr == nil && !allowed {
+				fmt.Fprintf(a.stdout, "%s: would skip (outside active hours; next allowed %s)\n", acct.ID(), fmtWhen(nextAt))
+				return nil
+			}
+		}
+	}
+	fmt.Fprintf(a.stdout, "%s: would ping with model %s (reason: %s)\n", acct.ID(), provider.Model(p, acct), dec.Reason)
 	return nil
 }
 
@@ -467,7 +660,7 @@ func (a *app) pause(args []string, on bool) error {
 func (a *app) remove(args []string) error {
 	fs := flag.NewFlagSet("remove", flag.ContinueOnError)
 	purge := fs.Bool("purge", false, "also delete the managed login, secrets and state")
-	ids, err := parse(fs, args)
+	ids, err := a.parse(fs, args)
 	if err != nil {
 		return err
 	}
@@ -561,26 +754,59 @@ func (a *app) rename(args []string) error {
 	return nil
 }
 
+type doctorAccountJSON struct {
+	ID     string           `json:"id"`
+	Mode   string           `json:"mode"`
+	OK     bool             `json:"ok"`
+	Checks []provider.Check `json:"checks"`
+}
+
 func (a *app) doctor(ctx context.Context, args []string) error {
-	accts, err := resolve(args)
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	ids, err := a.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	accts, err := a.resolve(ids)
 	if err != nil {
 		return err
 	}
 	failed := false
+	var report []doctorAccountJSON
 	for i, acct := range accts {
+		var checks []provider.Check
+		p, err := provider.Get(acct.Provider)
+		if err != nil {
+			checks = []provider.Check{{Name: "provider", Detail: err.Error()}}
+		} else {
+			checks = append(p.Doctor(ctx, acct), loginCheck(p, acct))
+		}
+		acctOK := true
+		for _, c := range checks {
+			if !c.OK {
+				acctOK = false
+				failed = true
+			}
+		}
+		if *asJSON {
+			report = append(report, doctorAccountJSON{ID: acct.ID(), Mode: mode(acct), OK: acctOK, Checks: checks})
+			continue
+		}
 		if i > 0 {
 			fmt.Fprintln(a.stdout)
 		}
 		fmt.Fprintf(a.stdout, "%s (%s)\n", acct.ID(), mode(acct))
-		p, err := provider.Get(acct.Provider)
-		if err != nil {
-			printCheck(a, provider.Check{Name: "provider", Detail: err.Error()})
-			failed = true
-			continue
-		}
-		for _, c := range append(p.Doctor(ctx, acct), loginCheck(p, acct)) {
+		for _, c := range checks {
 			printCheck(a, c)
-			failed = failed || !c.OK
+		}
+	}
+	if *asJSON {
+		if report == nil {
+			report = []doctorAccountJSON{}
+		}
+		if err := a.writeJSON(report); err != nil {
+			return err
 		}
 	}
 	if failed {
@@ -606,7 +832,7 @@ func (a *app) parseRun(args []string) (httpSettings, bool, error) {
 	fs.IntVar(&port, "port", cfg.Port, "HTTP port (implies --http)")
 	host := fs.String("host", cfg.Host, "HTTP bind address (implies --http)")
 	live := fs.Bool("live-usage", cfg.LiveUsage, "serve /usage, read live from the providers per request (implies --http)")
-	pos, err := parse(fs, args)
+	pos, err := a.parse(fs, args)
 	if err != nil {
 		return httpSettings{}, false, err
 	}

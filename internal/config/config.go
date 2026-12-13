@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -82,7 +83,8 @@ type Config struct {
 	} `toml:"log"`
 }
 
-// Load reads path (or the default location); a missing file is defaults.
+// Load reads path (or the default location when path is ""). A missing default
+// file returns defaults; an explicitly supplied missing path returns an error.
 func Load(path string) (*Config, error) {
 	c := &Config{}
 	c.Engine.MaxPingsPerWindow = 3
@@ -91,11 +93,13 @@ func Load(path string) (*Config, error) {
 	c.HTTP.Host, c.HTTP.Port = DefaultHTTPHost, DefaultHTTPPort
 	c.HTTP.MinInterval.Duration = 10 * time.Second
 	c.HTTP.ProbeTimeout.Duration = 10 * time.Second
-	if path == "" {
+
+	explicit := path != ""
+	if !explicit {
 		path = paths.ConfigFile()
 	}
 	md, err := toml.DecodeFile(path, c)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) && !explicit {
 		return c, nil
 	}
 	if err != nil {
@@ -114,7 +118,12 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: engine.%w", path, err)
 	}
 	if c.Metrics.Interval.Duration < 5*time.Second {
-		c.Metrics.Interval.Duration = 5 * time.Second
+		return nil, fmt.Errorf("%s: metrics.interval must be at least 5s", path)
+	}
+	if c.Metrics.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.Metrics.Listen); err != nil {
+			return nil, fmt.Errorf("%s: metrics.listen %q: %w", path, c.Metrics.Listen, err)
+		}
 	}
 	if c.HTTP.Port <= 0 || c.HTTP.Port > 65535 {
 		return nil, fmt.Errorf("%s: http.port must be 1-65535", path)
@@ -122,7 +131,20 @@ func Load(path string) (*Config, error) {
 	if c.HTTP.MinInterval.Duration < 0 || c.HTTP.ProbeTimeout.Duration <= 0 {
 		return nil, fmt.Errorf("%s: http.min_interval must be >= 0 and http.probe_timeout positive", path)
 	}
+	switch strings.ToLower(c.Log.Format) {
+	case "", "json", "text":
+	default:
+		return nil, fmt.Errorf("%s: log.format must be \"json\" or \"text\" (got %q)", path, c.Log.Format)
+	}
+	switch strings.ToLower(c.Log.Level) {
+	case "", "debug", "info", "warn", "warning", "error":
+	default:
+		return nil, fmt.Errorf("%s: log.level must be debug, info, warn, or error (got %q)", path, c.Log.Level)
+	}
 	c.Metrics.Textfile = paths.Expand(c.Metrics.Textfile)
+	for k, v := range c.CLI {
+		c.CLI[k] = paths.Expand(v)
+	}
 	if c.HTTP.AuthTokenFile != "" {
 		if c.HTTP.AuthToken != "" {
 			return nil, fmt.Errorf("%s: set only one of http.auth_token or http.auth_token_file", path)

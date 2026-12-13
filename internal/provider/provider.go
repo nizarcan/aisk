@@ -76,9 +76,9 @@ const LoginWarnBefore = 3 * 24 * time.Hour
 
 // Check is one doctor result.
 type Check struct {
-	Name   string
-	OK     bool
-	Detail string
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail"`
 }
 
 // Provider is one subscription provider adapter.

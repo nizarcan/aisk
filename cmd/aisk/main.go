@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/nizarcan/aisk/internal/config"
+	"github.com/nizarcan/aisk/internal/paths"
 	"github.com/nizarcan/aisk/internal/provider"
 
 	_ "github.com/nizarcan/aisk/internal/provider/antigravity"
@@ -32,14 +33,15 @@ by sending a one-word prompt through the provider's own CLI.
 
 Usage:
   aisk login -p <provider> -n <name> [--adopt] [--config-dir DIR] [--model M] [-- CLI login args]
-  aisk accounts
-  aisk status [account...]
-  aisk ping <account> [--force]
+  aisk accounts [--json]
+  aisk status [--no-probe] [--json] [account...]
+  aisk ping <account> [--force] [--dry-run]
   aisk pause <account> | aisk resume <account>
   aisk remove <account> [--purge]
   aisk rename <account> <new-name>
-  aisk doctor [account...]
+  aisk doctor [--json] [account...]
   aisk run [--http [-p PORT] [--host ADDR] [--live-usage]]
+  aisk completion <bash|zsh|fish>
   aisk version
 
 aisk run only keeps windows alive. --http also serves /livez, /healthz,
@@ -48,6 +50,7 @@ which reads every account's usage live on each request.
 
 Accounts are named provider:name (e.g. claude:work). Providers: %s.
 Global flag: --config FILE (default %s).
+Run "aisk <command> --help" for subcommand flags.
 `
 
 type app struct {
@@ -60,7 +63,7 @@ type app struct {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:]); err != nil {
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, os.Stdin); err != nil {
 		var ue usageError
 		if errors.As(err, &ue) {
 			fmt.Fprintf(os.Stderr, "aisk: %v\n\n", err)
@@ -78,97 +81,159 @@ func (e usageError) Error() string { return e.msg }
 
 func usagef(format string, a ...any) error { return usageError{fmt.Sprintf(format, a...)} }
 
+var errHelpShown = errors.New("help shown")
+
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, usage, strings.Join(provider.IDs(), ", "), configPathHint())
+	fmt.Fprintf(w, usage, strings.Join(provider.IDs(), ", "), paths.ConfigFile())
 }
 
-func run(ctx context.Context, args []string) error {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, stdin io.Reader) error {
 	cfgPath := ""
-	// --config may precede the subcommand.
-	for len(args) >= 2 && (args[0] == "--config" || args[0] == "-config") {
-		cfgPath, args = args[1], args[2:]
+	// --config / -config / --config=... may precede the subcommand.
+	for len(args) > 0 {
+		switch {
+		case args[0] == "--config" || args[0] == "-config":
+			if len(args) < 2 {
+				return usagef("%s needs a file path", args[0])
+			}
+			cfgPath, args = args[1], args[2:]
+		case strings.HasPrefix(args[0], "--config="):
+			cfgPath, args = strings.TrimPrefix(args[0], "--config="), args[1:]
+		case strings.HasPrefix(args[0], "-config="):
+			cfgPath, args = strings.TrimPrefix(args[0], "-config="), args[1:]
+		default:
+			goto doneGlobal
+		}
 	}
+doneGlobal:
 	if len(args) == 0 {
-		printUsage(os.Stdout)
+		printUsage(stdout)
 		return nil
 	}
 	cmd, rest := args[0], args[1:]
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
-		printUsage(os.Stdout)
+		printUsage(stdout)
 		return nil
 	}
 	if cmd == "version" || cmd == "--version" {
-		fmt.Println("aisk", version)
+		fmt.Fprintln(stdout, "aisk", version)
 		return nil
 	}
+	if cmd == "completion" {
+		return (&app{stdout: stdout, stderr: stderr, stdin: stdin}).completion(rest)
+	}
 
-	// Subcommands accept --config too; pull it out before their own flags.
-	rest, cfgPath = extractConfig(rest, cfgPath)
+	// Subcommands accept --config too (before any "--" passthrough separator).
+	var err error
+	rest, cfgPath, err = extractConfig(rest, cfgPath)
+	if err != nil {
+		return err
+	}
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return err
 	}
 	provider.SetCLIOverrides(cfg.CLI)
 	provider.SetUserAgent("aisk/" + version)
-	a := &app{cfg: cfg, stdout: os.Stdout, stderr: os.Stderr, stdin: os.Stdin}
+	a := &app{cfg: cfg, stdout: stdout, stderr: stderr, stdin: stdin}
 
 	switch cmd {
 	case "login":
-		return a.login(ctx, rest)
+		err = a.login(ctx, rest)
 	case "accounts", "list", "ls":
-		return a.accounts(rest)
+		err = a.accounts(rest)
 	case "status":
-		return a.status(ctx, rest)
+		err = a.status(ctx, rest)
 	case "ping":
-		return a.ping(ctx, rest)
+		err = a.ping(ctx, rest)
 	case "pause":
-		return a.pause(rest, true)
+		err = a.pause(rest, true)
 	case "resume":
-		return a.pause(rest, false)
+		err = a.pause(rest, false)
 	case "remove", "rm":
-		return a.remove(rest)
+		err = a.remove(rest)
 	case "rename", "mv":
-		return a.rename(rest)
+		err = a.rename(rest)
 	case "doctor":
-		return a.doctor(ctx, rest)
+		err = a.doctor(ctx, rest)
 	case "run", "daemon":
-		return a.daemon(ctx, rest)
+		err = a.daemon(ctx, rest)
 	default:
 		return usagef("unknown command %q", cmd)
 	}
+	if errors.Is(err, errHelpShown) {
+		return nil
+	}
+	return err
 }
 
-func extractConfig(args []string, cur string) ([]string, string) {
+func extractConfig(args []string, cur string) ([]string, string, error) {
 	var out []string
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
 		switch {
-		case (args[i] == "--config" || args[i] == "-config") && i+1 < len(args):
+		case args[i] == "--config" || args[i] == "-config":
+			if i+1 >= len(args) {
+				return nil, "", usagef("%s needs a file path", args[i])
+			}
 			cur = args[i+1]
 			i++
 		case strings.HasPrefix(args[i], "--config="):
 			cur = strings.TrimPrefix(args[i], "--config=")
+		case strings.HasPrefix(args[i], "-config="):
+			cur = strings.TrimPrefix(args[i], "-config=")
 		default:
 			out = append(out, args[i])
 		}
 	}
-	return out, cur
+	return out, cur, nil
 }
 
-// parse parses flags interspersed with positional arguments.
-func parse(fs *flag.FlagSet, args []string) ([]string, error) {
+// parse parses flags interspersed with positional arguments, stopping flag
+// parsing at "--" and printing subcommand help cleanly on -h/--help.
+func (a *app) parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	fs.SetOutput(io.Discard)
 	var pos []string
-	for {
-		if err := fs.Parse(args); err != nil {
-			return nil, usagef("%s: %v", fs.Name(), err)
-		}
-		args = fs.Args()
-		if len(args) == 0 {
+	for len(args) > 0 {
+		if args[0] == "--" {
+			pos = append(pos, args[1:]...)
 			return pos, nil
 		}
-		pos = append(pos, args[0])
-		args = args[1:]
+		// Find any "--" ahead so fs.Parse does not swallow it before we can
+		// treat the remainder as positional arguments.
+		var tail []string
+		for i, arg := range args {
+			if arg == "--" {
+				tail = args[i+1:]
+				args = args[:i]
+				break
+			}
+		}
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				out := a.stdout
+				if out == nil {
+					out = os.Stdout
+				}
+				fmt.Fprintf(out, "Usage: aisk %s [flags]\n\nFlags:\n", fs.Name())
+				fs.SetOutput(out)
+				fs.PrintDefaults()
+				return nil, errHelpShown
+			}
+			return nil, usagef("%s: %v", fs.Name(), err)
+		}
+		rem := fs.Args()
+		if len(rem) == 0 {
+			pos = append(pos, tail...)
+			return pos, nil
+		}
+		pos = append(pos, rem[0])
+		args = append(rem[1:], tail...)
 	}
+	return pos, nil
 }
 
 func newLogger(cfg *config.Config, w io.Writer, forceText bool) *slog.Logger {
