@@ -37,9 +37,6 @@ type keychain interface {
 	Delete(service, acct string) error
 }
 
-// kc is nil where there is no Keychain; tests replace it.
-var kc = defaultKeychain()
-
 func defaultKeychain() keychain {
 	if runtime.GOOS != "darwin" {
 		return nil
@@ -187,19 +184,19 @@ func keychainAccount() string {
 // CopyLogin: a managed account's Keychain item is keyed on its config
 // directory, so a rename copies it to the new directory's name. Files in
 // the directory move with it and need nothing.
-func (adapter) CopyLogin(from, to *account.Account) (bool, error) {
-	if kc == nil || from.Adopted {
+func (p *adapter) CopyLogin(from, to *account.Account) (bool, error) {
+	if p.kc == nil || from.Adopted {
 		return false, nil
 	}
 	acct := keychainAccount()
-	secret, err := kc.Read(keychainServiceFor(from), acct)
+	secret, err := p.kc.Read(keychainServiceFor(from), acct)
 	if errors.Is(err, errNoKeychainItem) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if err := kc.Write(keychainServiceFor(to), acct, secret); err != nil {
+	if err := p.kc.Write(keychainServiceFor(to), acct, secret); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -207,12 +204,12 @@ func (adapter) CopyLogin(from, to *account.Account) (bool, error) {
 
 // DropLogin deletes a managed account's Keychain item and clears any cached
 // refresher state. Adopted logins belong to the user and are never touched.
-func (adapter) DropLogin(a *account.Account) error {
-	refreshers.Delete(configDir(a))
-	if kc == nil || a.Adopted {
+func (p *adapter) DropLogin(a *account.Account) error {
+	p.refreshers.Delete(configDir(a))
+	if p.kc == nil || a.Adopted {
 		return nil
 	}
-	err := kc.Delete(keychainServiceFor(a), keychainAccount())
+	err := p.kc.Delete(keychainServiceFor(a), keychainAccount())
 	if errors.Is(err, errNoKeychainItem) {
 		return nil
 	}

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -115,28 +116,59 @@ type LoginMover interface {
 	DropLogin(a *account.Account) error
 }
 
-var registry = map[string]Provider{}
-
-// Register adds a provider; called from adapter init functions.
-func Register(p Provider) { registry[p.ID()] = p }
-
-// Get returns a registered provider.
-func Get(id string) (Provider, error) {
-	if p, ok := registry[id]; ok {
-		return p, nil
-	}
-	return nil, fmt.Errorf("unknown provider %q (known: %s)", id, strings.Join(IDs(), ", "))
+// Registry holds provider adapters keyed by provider ID and is safe for
+// concurrent use.
+type Registry struct {
+	mu        sync.RWMutex
+	providers map[string]Provider
 }
 
-// IDs lists registered providers.
-func IDs() []string {
-	ids := make([]string, 0, len(registry))
-	for id := range registry {
+// NewRegistry returns an empty provider registry.
+func NewRegistry() *Registry {
+	return &Registry{providers: map[string]Provider{}}
+}
+
+// Register adds a provider to r.
+func (r *Registry) Register(p Provider) {
+	r.mu.Lock()
+	r.providers[p.ID()] = p
+	r.mu.Unlock()
+}
+
+// Get returns a registered provider from r.
+func (r *Registry) Get(id string) (Provider, error) {
+	r.mu.RLock()
+	p, ok := r.providers[id]
+	r.mu.RUnlock()
+	if ok {
+		return p, nil
+	}
+	return nil, fmt.Errorf("unknown provider %q (known: %s)", id, strings.Join(r.IDs(), ", "))
+}
+
+// IDs lists registered providers in sorted order.
+func (r *Registry) IDs() []string {
+	r.mu.RLock()
+	ids := make([]string, 0, len(r.providers))
+	for id := range r.providers {
 		ids = append(ids, id)
 	}
+	r.mu.RUnlock()
 	slices.Sort(ids)
 	return ids
 }
+
+// DefaultRegistry is the process-wide registry populated by built-in adapters.
+var DefaultRegistry = NewRegistry()
+
+// Register adds a provider to DefaultRegistry; called from adapter init functions.
+func Register(p Provider) { DefaultRegistry.Register(p) }
+
+// Get returns a registered provider from DefaultRegistry.
+func Get(id string) (Provider, error) { return DefaultRegistry.Get(id) }
+
+// IDs lists providers registered in DefaultRegistry.
+func IDs() []string { return DefaultRegistry.IDs() }
 
 // Model is the account's ping model, defaulting to the provider's.
 func Model(p Provider, a *account.Account) string {
@@ -146,8 +178,44 @@ func Model(p Provider, a *account.Account) string {
 	return p.DefaultModel()
 }
 
-// CLIOverrides maps provider ID to a configured CLI path (from config.toml).
-var CLIOverrides = map[string]string{}
+var (
+	runtimeMu    sync.RWMutex
+	cliOverrides = map[string]string{}
+	userAgent    = "aisk/dev"
+)
+
+// SetCLIOverrides replaces the configured CLI path overrides (from config.toml).
+func SetCLIOverrides(m map[string]string) {
+	runtimeMu.Lock()
+	cliOverrides = make(map[string]string, len(m))
+	for k, v := range m {
+		cliOverrides[k] = v
+	}
+	runtimeMu.Unlock()
+}
+
+// CLIOverride returns the configured CLI path override for providerID, if any.
+func CLIOverride(providerID string) string {
+	runtimeMu.RLock()
+	v := cliOverrides[providerID]
+	runtimeMu.RUnlock()
+	return v
+}
+
+// SetUserAgent sets the User-Agent header sent on outbound HTTP requests.
+func SetUserAgent(ua string) {
+	runtimeMu.Lock()
+	userAgent = ua
+	runtimeMu.Unlock()
+}
+
+// GetUserAgent returns the current User-Agent header value.
+func GetUserAgent() string {
+	runtimeMu.RLock()
+	ua := userAgent
+	runtimeMu.RUnlock()
+	return ua
+}
 
 // searchPath is appended to PATH when looking for CLIs, because services
 // often run with a minimal PATH.
@@ -167,7 +235,7 @@ func searchPath() []string {
 // FindCLI resolves a provider CLI: account override, config override, PATH,
 // then well-known install locations.
 func FindCLI(a *account.Account, providerID, name string) (string, error) {
-	for _, c := range []string{a.CLI, CLIOverrides[providerID]} {
+	for _, c := range []string{a.CLI, CLIOverride(providerID)} {
 		if c != "" {
 			c = paths.Expand(c)
 			if _, err := os.Stat(c); err != nil {

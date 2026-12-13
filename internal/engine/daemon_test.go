@@ -122,10 +122,11 @@ func TestRefreshLoginsDoesNotBlockSnapshots(t *testing.T) {
 		inLogin: make(chan struct{}, 1),
 		release: make(chan struct{}),
 	}
-	provider.Register(bp)
+	reg := provider.NewRegistry()
+	reg.Register(bp)
 
 	a := &account.Account{Provider: bp.ID(), Name: "slow"}
-	e := New(Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	e := New(Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Provider: reg.Get})
 	// Seed snapshot without calling blocking LoginInfo directly.
 	e.mu.Lock()
 	e.snaps[a.ID()] = Snapshot{Account: a}
@@ -203,7 +204,8 @@ func (d *daemonTestProv) Ping(context.Context, *account.Account) (*provider.Ping
 func TestDaemonRunHotReloadRemoveAndCorruptIsolation(t *testing.T) {
 	t.Setenv("AISK_HOME", t.TempDir())
 	prov := &daemonTestProv{id: "daemontest"}
-	provider.Register(prov)
+	reg := provider.NewRegistry()
+	reg.Register(prov)
 
 	// Create one valid account and one corrupt account.
 	good := &account.Account{Provider: prov.id, Name: "good", CreatedAt: time.Now().UTC()}
@@ -221,6 +223,7 @@ func TestDaemonRunHotReloadRemoveAndCorruptIsolation(t *testing.T) {
 	var forgot sync.Map
 	e := New(Options{
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Provider:       reg.Get,
 		RescanInterval: 20 * time.Millisecond,
 		PollSlice:      20 * time.Millisecond,
 		OnForget:       func(id string) { forgot.Store(id, true) },

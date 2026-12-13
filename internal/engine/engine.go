@@ -34,8 +34,10 @@ type Options struct {
 	// MaxPingsPerWindow caps unconfirmed pings per window length.
 	MaxPingsPerWindow int
 	// Now is the clock (tests inject a fake one).
-	Now    func() time.Time
-	Logger *slog.Logger
+	Now func() time.Time
+	// Provider resolves provider IDs (defaults to provider.Get).
+	Provider func(id string) (provider.Provider, error)
+	Logger   *slog.Logger
 	// OnUpdate is called after an account snapshot changes (exporters).
 	OnUpdate func()
 	// OnForget is called after an account snapshot is removed (e.g. to evict
@@ -131,6 +133,9 @@ func New(opts Options) *Engine {
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.Provider == nil {
+		opts.Provider = provider.Get
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -324,7 +329,7 @@ func (e *Engine) RefreshLogins() {
 	}
 	updates := make([]update, 0, len(targets))
 	for _, t := range targets {
-		p, err := provider.Get(t.acct.Provider)
+		p, err := e.opts.Provider(t.acct.Provider)
 		if err != nil {
 			continue
 		}

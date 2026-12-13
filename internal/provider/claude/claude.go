@@ -38,25 +38,30 @@ const (
 	refreshRetry = 5 * time.Minute
 )
 
-type adapter struct{}
+type adapter struct {
+	kc         keychain
+	refreshers sync.Map // config dir -> *refresher
+}
 
-func init() { provider.Register(adapter{}) }
+func newAdapter(k keychain) *adapter { return &adapter{kc: k} }
 
-func (adapter) ID() string           { return "claude" }
-func (adapter) DisplayName() string  { return "Claude" }
-func (adapter) DefaultModel() string { return "haiku" }
+func init() { provider.Register(newAdapter(defaultKeychain())) }
+
+func (*adapter) ID() string           { return "claude" }
+func (*adapter) DisplayName() string  { return "Claude" }
+func (*adapter) DefaultModel() string { return "haiku" }
 
 // Params: Claude floors reported window ends to the hour, projections
 // included, so an unused window may look up to an hour shorter than five
 // hours; the slack covers that.
-func (adapter) Params() window.Params {
+func (*adapter) Params() window.Params {
 	return window.Params{Length: 5 * time.Hour, Grace: time.Minute, Slack: 65 * time.Minute}
 }
 
 // ConfirmAt: Claude reports window ends on the hour, and a projected
 // (unanchored) window floors the same way, so the two only become
 // distinguishable once the projection crosses the next hour.
-func (adapter) ConfirmAt(pingAt time.Time) time.Time {
+func (*adapter) ConfirmAt(pingAt time.Time) time.Time {
 	return pingAt.Truncate(time.Hour).Add(65 * time.Minute)
 }
 
@@ -114,11 +119,11 @@ type credentials struct {
 
 // readCredentials reads the login the way Claude Code stores it: the
 // Keychain on macOS, falling back to <config dir>/.credentials.json.
-func readCredentials(a *account.Account) (*credentials, error) {
+func (p *adapter) readCredentials(a *account.Account) (*credentials, error) {
 	var kcErr error
-	if kc != nil {
+	if p.kc != nil {
 		service := keychainServiceFor(a)
-		raw, err := kc.Read(service, keychainAccount())
+		raw, err := p.kc.Read(service, keychainAccount())
 		if err == nil {
 			c, perr := parseCredentials(raw)
 			if perr == nil {
@@ -166,8 +171,8 @@ func msTime(ms float64) time.Time {
 
 // LoginInfo: the refresh token ends the login (about four weeks after
 // signing in); the access token lasts hours and is renewed by Claude Code.
-func (adapter) LoginInfo(a *account.Account) (*provider.LoginInfo, error) {
-	c, err := readCredentials(a)
+func (p *adapter) LoginInfo(a *account.Account) (*provider.LoginInfo, error) {
+	c, err := p.readCredentials(a)
 	if err != nil {
 		return nil, err
 	}
@@ -187,8 +192,8 @@ func (c *credentials) fresh() bool {
 	return c.OAuth.ExpiresAt <= 0 || time.Now().Add(tokenSkew).Before(msTime(c.OAuth.ExpiresAt))
 }
 
-func token(a *account.Account) (string, error) {
-	c, err := readCredentials(a)
+func (p *adapter) token(a *account.Account) (string, error) {
+	c, err := p.readCredentials(a)
 	if err != nil {
 		return "", err
 	}
@@ -206,20 +211,18 @@ type refresher struct {
 	lastErr  error
 }
 
-var refreshers sync.Map // config dir -> *refresher
-
 // RefreshToken has Claude Code renew an expired access token by running
 // `claude auth status --text`, which makes no model call. The text report
 // fetches the account profile, so Claude Code renews the token first;
 // `--json` only reads local state and leaves it expired. The non-essential
 // traffic switch the pings set is dropped too, in case it suppresses the
 // fetch. Success means expiresAt moved.
-func (p adapter) RefreshToken(ctx context.Context, a *account.Account) error {
-	v, _ := refreshers.LoadOrStore(configDir(a), &refresher{})
+func (p *adapter) RefreshToken(ctx context.Context, a *account.Account) error {
+	v, _ := p.refreshers.LoadOrStore(configDir(a), &refresher{})
 	r := v.(*refresher)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	before, err := readCredentials(a)
+	before, err := p.readCredentials(a)
 	if err != nil {
 		return err
 	}
@@ -237,7 +240,7 @@ func (p adapter) RefreshToken(ctx context.Context, a *account.Account) error {
 	return nil
 }
 
-func (p adapter) runRefresh(ctx context.Context, a *account.Account) error {
+func (p *adapter) runRefresh(ctx context.Context, a *account.Account) error {
 	cli, err := provider.FindCLI(a, p.ID(), "claude")
 	if err != nil {
 		return err
@@ -250,7 +253,7 @@ func (p adapter) runRefresh(ctx context.Context, a *account.Account) error {
 	if err != nil {
 		return fmt.Errorf("claude auth status: %w", err)
 	}
-	after, err := readCredentials(a)
+	after, err := p.readCredentials(a)
 	if err != nil {
 		return err
 	}
@@ -295,8 +298,8 @@ func convert(name string, u *usageWindow) window.Window {
 	return w
 }
 
-func (adapter) Probe(ctx context.Context, a *account.Account) (*window.Usage, error) {
-	tok, err := token(a)
+func (p *adapter) Probe(ctx context.Context, a *account.Account) (*window.Usage, error) {
+	tok, err := p.token(a)
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +349,7 @@ type pingOutput struct {
 	TotalCostUSD *float64 `json:"total_cost_usd"`
 }
 
-func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingResult, error) {
+func (p *adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingResult, error) {
 	cli, err := provider.FindCLI(a, p.ID(), "claude")
 	if err != nil {
 		return nil, err
@@ -397,9 +400,9 @@ func (p adapter) Ping(ctx context.Context, a *account.Account) (*provider.PingRe
 	}, nil
 }
 
-func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.LoginOptions) error {
+func (p *adapter) Login(ctx context.Context, a *account.Account, opts provider.LoginOptions) error {
 	if a.Adopted {
-		if _, err := readCredentials(a); err != nil {
+		if _, err := p.readCredentials(a); err != nil {
 			return fmt.Errorf("%w; log in with `claude auth login` first, or drop --adopt for a separate login", err)
 		}
 		return nil
@@ -413,17 +416,17 @@ func (p adapter) Login(ctx context.Context, a *account.Account, opts provider.Lo
 	if err := provider.RunInteractive(ctx, opts, configDir(a), env, cli, append([]string{"auth", "login"}, opts.ExtraArgs...)...); err != nil {
 		return fmt.Errorf("claude auth login: %w", err)
 	}
-	if _, err := readCredentials(a); err != nil {
+	if _, err := p.readCredentials(a); err != nil {
 		return fmt.Errorf("login finished but %w", err)
 	}
 	return nil
 }
 
-func (p adapter) Doctor(ctx context.Context, a *account.Account) []provider.Check {
+func (p *adapter) Doctor(ctx context.Context, a *account.Account) []provider.Check {
 	var checks []provider.Check
 	_, cliChk, _ := provider.CheckCLI(ctx, a, p.ID(), "claude", envFor(a))
 	checks = append(checks, cliChk)
-	c, err := readCredentials(a)
+	c, err := p.readCredentials(a)
 	if err != nil {
 		checks = append(checks, provider.Check{Name: "login", Detail: err.Error()})
 		return checks

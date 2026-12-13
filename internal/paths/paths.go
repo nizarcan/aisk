@@ -11,6 +11,39 @@ import (
 	"strings"
 )
 
+// Layout holds a resolved set of aisk directories.
+type Layout struct {
+	ConfigFile string
+	DataDir    string
+	StateDir   string
+}
+
+// AccountsDir is the account registry root within l.
+func (l Layout) AccountsDir() string { return filepath.Join(l.DataDir, "accounts") }
+
+// FromHome builds a self-contained Layout rooted under root.
+func FromHome(root string) Layout {
+	r := Expand(root)
+	return Layout{
+		ConfigFile: filepath.Join(r, "config.toml"),
+		DataDir:    filepath.Join(r, "data"),
+		StateDir:   filepath.Join(r, "state"),
+	}
+}
+
+// Resolve computes the current Layout from AISK_HOME or XDG environment
+// variables.
+func Resolve() Layout {
+	if r := os.Getenv("AISK_HOME"); r != "" {
+		return FromHome(r)
+	}
+	return Layout{
+		ConfigFile: filepath.Join(xdg("XDG_CONFIG_HOME", ".config"), "aisk", "config.toml"),
+		DataDir:    filepath.Join(xdg("XDG_DATA_HOME", ".local/share"), "aisk"),
+		StateDir:   filepath.Join(xdg("XDG_STATE_HOME", ".local/state"), "aisk"),
+	}
+}
+
 // Home returns the user's home directory, or "/" if it cannot be resolved.
 func Home() string {
 	if h, err := os.UserHomeDir(); err == nil && h != "" {
@@ -37,36 +70,14 @@ func xdg(env, fallback string) string {
 	return filepath.Join(Home(), fallback)
 }
 
-func root(sub string) (string, bool) {
-	if r := os.Getenv("AISK_HOME"); r != "" {
-		return filepath.Join(Expand(r), sub), true
-	}
-	return "", false
-}
-
 // ConfigFile is the optional global configuration file.
-func ConfigFile() string {
-	if r, ok := root("config.toml"); ok {
-		return r
-	}
-	return filepath.Join(xdg("XDG_CONFIG_HOME", ".config"), "aisk", "config.toml")
-}
+func ConfigFile() string { return Resolve().ConfigFile }
 
 // DataDir holds account registrations, managed CLI homes, and secrets.
-func DataDir() string {
-	if r, ok := root("data"); ok {
-		return r
-	}
-	return filepath.Join(xdg("XDG_DATA_HOME", ".local/share"), "aisk")
-}
+func DataDir() string { return Resolve().DataDir }
 
 // StateDir holds per-account runtime state.
-func StateDir() string {
-	if r, ok := root("state"); ok {
-		return r
-	}
-	return filepath.Join(xdg("XDG_STATE_HOME", ".local/state"), "aisk")
-}
+func StateDir() string { return Resolve().StateDir }
 
 // AccountsDir is the account registry root.
-func AccountsDir() string { return filepath.Join(DataDir(), "accounts") }
+func AccountsDir() string { return Resolve().AccountsDir() }

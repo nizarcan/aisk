@@ -63,7 +63,7 @@ func (e *Engine) Run(ctx context.Context) error {
 				// Previous worker for this ID is still draining; start on next scan.
 				continue
 			}
-			p, err := provider.Get(a.Provider)
+			p, err := e.opts.Provider(a.Provider)
 			if err != nil {
 				log.Error("skipping account", "account", id, "err", err)
 				continue

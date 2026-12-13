@@ -154,7 +154,7 @@ func fetchCatalog(ctx context.Context, dest string) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", provider.UserAgent)
+	req.Header.Set("User-Agent", provider.GetUserAgent())
 	resp, err := catalogHTTP.Do(req)
 	if err != nil {
 		return err

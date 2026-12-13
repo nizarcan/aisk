@@ -108,10 +108,8 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	for id, path := range cfg.CLI {
-		provider.CLIOverrides[id] = path
-	}
-	provider.UserAgent = "aisk/" + version
+	provider.SetCLIOverrides(cfg.CLI)
+	provider.SetUserAgent("aisk/" + version)
 	a := &app{cfg: cfg, stdout: os.Stdout, stderr: os.Stderr, stdin: os.Stdin}
 
 	switch cmd {

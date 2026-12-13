@@ -9,9 +9,6 @@ import (
 	"time"
 )
 
-// UserAgent is sent on usage-endpoint requests; set by main from the version.
-var UserAgent = "aisk/dev"
-
 var httpClient = &http.Client{Timeout: 20 * time.Second}
 
 // HTTPClient returns the shared HTTP client used by provider adapters.
@@ -24,7 +21,7 @@ func GetJSON(ctx context.Context, url string, headers map[string]string, out any
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("User-Agent", GetUserAgent())
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
