@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -117,5 +118,59 @@ func TestMoveRollsBack(t *testing.T) {
 	}
 	if _, err := os.Stat(a.StateDir()); err != nil {
 		t.Fatalf("state not restored: %v", err)
+	}
+}
+
+func TestDirConcurrentSafe(t *testing.T) {
+	t.Setenv("AISK_HOME", t.TempDir())
+	a := &Account{Provider: "claude", Name: "concurrent"}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = a.Dir()
+			_ = a.HomeDir()
+			_ = a.SecretsDir()
+		}()
+	}
+	wg.Wait()
+}
+
+func TestListHandlesGlobCharsAndIsolatesCorrupt(t *testing.T) {
+	// Include glob metacharacters in AISK_HOME.
+	home := filepath.Join(t.TempDir(), "aisk[test]*?")
+	t.Setenv("AISK_HOME", home)
+
+	good := newAccount(t, "good")
+	bad := newAccount(t, "bad")
+	// Corrupt bad's account.json.
+	if err := os.WriteFile(filepath.Join(bad.Dir(), "account.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A removed-without-purge directory should be silently skipped, not an error.
+	removed := newAccount(t, "removed")
+	if err := Remove(removed, false); err != nil {
+		t.Fatal(err)
+	}
+
+	accts, loadErrs, err := ListPartial()
+	if err != nil {
+		t.Fatalf("unexpected fatal error: %v", err)
+	}
+	if len(accts) != 1 || accts[0].ID() != good.ID() {
+		t.Fatalf("expected only %s, got %+v", good.ID(), accts)
+	}
+	if len(loadErrs) != 1 {
+		t.Fatalf("expected 1 load error, got %+v", loadErrs)
+	}
+
+	// List returns both valid accounts and the joined error.
+	all, err := List()
+	if err == nil {
+		t.Fatal("expected joined error from List")
+	}
+	if len(all) != 1 || all[0].ID() != good.ID() {
+		t.Fatalf("expected valid account alongside error, got %+v", all)
 	}
 }

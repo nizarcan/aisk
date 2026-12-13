@@ -10,13 +10,14 @@
 package account
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,10 +56,10 @@ func (a *Account) ID() string { return a.Provider + ":" + a.Name }
 
 // Dir is the account's registry directory.
 func (a *Account) Dir() string {
-	if a.dir == "" {
-		a.dir = filepath.Join(paths.AccountsDir(), a.Provider, a.Name)
+	if a.dir != "" {
+		return a.dir
 	}
-	return a.dir
+	return filepath.Join(paths.AccountsDir(), a.Provider, a.Name)
 }
 
 // HomeDir is where a managed account's provider CLI keeps its login.
@@ -115,22 +116,76 @@ func load(dir string) (*Account, error) {
 	return &a, nil
 }
 
-// List returns every registered account, sorted by ID.
+// LoadError describes one account directory that failed to load during a scan.
+type LoadError struct {
+	Dir string
+	Err error
+}
+
+func (e LoadError) Error() string { return e.Err.Error() }
+func (e LoadError) Unwrap() error { return e.Err }
+
+// ListPartial reads every registered account, isolating corrupt or unreadable
+// account directories into loadErrs instead of aborting the whole scan.
+// A non-nil fatal error is returned only if the accounts root itself cannot be
+// read. Valid accounts are returned sorted by ID.
+func ListPartial() ([]*Account, []LoadError, error) {
+	root := paths.AccountsDir()
+	provEntries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	var out []*Account
+	var loadErrs []LoadError
+	for _, pe := range provEntries {
+		if !pe.IsDir() {
+			continue
+		}
+		provDir := filepath.Join(root, pe.Name())
+		acctEntries, err := os.ReadDir(provDir)
+		if err != nil {
+			loadErrs = append(loadErrs, LoadError{Dir: provDir, Err: err})
+			continue
+		}
+		for _, ae := range acctEntries {
+			if !ae.IsDir() {
+				continue
+			}
+			dir := filepath.Join(provDir, ae.Name())
+			a, err := load(dir)
+			if errors.Is(err, ErrNotFound) {
+				// Removed without --purge leaves the directory without account.json.
+				continue
+			}
+			if err != nil {
+				loadErrs = append(loadErrs, LoadError{Dir: dir, Err: err})
+				continue
+			}
+			out = append(out, a)
+		}
+	}
+	slices.SortFunc(out, func(a, b *Account) int { return cmp.Compare(a.ID(), b.ID()) })
+	return out, loadErrs, nil
+}
+
+// List returns every registered account, sorted by ID. If any account failed to
+// load, the valid accounts are still returned alongside a joined error.
 func List() ([]*Account, error) {
-	matches, err := filepath.Glob(filepath.Join(paths.AccountsDir(), "*", "*", "account.json"))
+	accts, loadErrs, err := ListPartial()
 	if err != nil {
 		return nil, err
 	}
-	var out []*Account
-	for _, m := range matches {
-		a, err := load(filepath.Dir(m))
-		if err != nil {
-			return nil, err
+	if len(loadErrs) > 0 {
+		errs := make([]error, len(loadErrs))
+		for i, le := range loadErrs {
+			errs[i] = le
 		}
-		out = append(out, a)
+		return accts, errors.Join(errs...)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID() < out[j].ID() })
-	return out, nil
+	return accts, nil
 }
 
 // EnsureDirs creates the account directories without registering it.
