@@ -1,34 +1,14 @@
-# HTTP Status Server & Prometheus Metrics
-
-`aisk run` is keepalive-only by default. Enable the optional HTTP server with `--http` (default `127.0.0.1:9878`; `-p`/`--port`, `--host`, and `--live-usage` imply `--http`) or `[http] enabled = true` in `config.toml`.
-
-## Endpoints
-
-| Endpoint | Description |
-|---|---|
-| `GET /livez` | Returns `ok` while the process is up (exempt from Bearer auth) |
-| `GET /healthz` | JSON health report. Returns `503` when `failing` (stalled worker, stale heartbeat, failing scan). Probe/ping failures, exhausted ping budget, and expiring logins report `degraded` (`200` unless `?strict=1`) |
-| `GET /status`, `/status/{provider:name}` | Daemon's cached view of every account (state, window, next check/ping, last ping, budget, login lifetime, health, usage windows). Makes no outbound calls |
-| `GET /metrics` | Prometheus text exposition |
-| `GET /usage`, `/usage/{provider:name}` | Enabled only with `--live-usage`: queries providers concurrently and returns fresh usage windows |
-
-### Live Usage (`/usage`)
-
-- Concurrent requests for the same account share one in-flight probe.
-- Successful reads younger than `[http] min_interval` (default `10s`; `0s` disables caching) are reused and marked `"cached": true`. Transient failures are not cached.
-- Expired Claude access tokens are renewed automatically during live reads. Failed entries include `error`, `token_expired` (when applicable), and the daemon's `last_known` report. `/usage` returns `502` only if every account failed.
-- Live reads refresh what `/status` and `/metrics` display without affecting keepalive decisions.
-
-### Security
-
-- **Loopback DNS-rebinding guard:** when bound to a loopback address without auth configured, requests with non-loopback `Host` headers are rejected with `403`.
-- **Bearer authentication:** set `[http] auth_token` or `[http] auth_token_file` in `config.toml` to require `Authorization: Bearer <token>` on all endpoints except `/livez` (strongly recommended for non-loopback binds).
-
-## Prometheus Metrics
+# Prometheus Metrics
 
 Exposed on `GET /metrics` and/or written atomically to `[metrics] textfile` for the `node_exporter` textfile collector. All per-account metrics carry `provider` and `account` labels.
 
-### Gauges
+```toml
+[metrics]
+textfile = "/var/lib/keepalive-metrics/aisk.prom"
+interval = "30s"
+```
+
+## Gauges
 
 | Metric | Meaning |
 |---|---|
@@ -58,7 +38,7 @@ Exposed on `GET /metrics` and/or written atomically to `[metrics] textfile` for 
 | `aisk_last_probe_duration_seconds` | Duration of the last usage check |
 | `aisk_last_ping_duration_seconds` | Duration of the last ping |
 
-### Counters
+## Counters
 
 | Metric | Meaning |
 |---|---|
@@ -67,7 +47,7 @@ Exposed on `GET /metrics` and/or written atomically to `[metrics] textfile` for 
 | `aisk_token_refreshes_total{outcome}` | Process-lifetime non-ping token renewals (`ok`, `error`) |
 | `aisk_ping_cost_usd_total` | Cumulative API-equivalent ping cost reported by provider CLIs |
 
-### Suggested Alert Rules
+## Suggested Alert Rules
 
 Exclude paused accounts with `unless on(provider, account) aisk_paused == 1`:
 

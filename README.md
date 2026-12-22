@@ -1,8 +1,6 @@
 # aisk
 
-**AI subscription keepalive daemon.**
-
-AI coding subscriptions reset in rolling 5-hour session windows that only begin on your first request. `aisk` starts the next window the moment the previous one ends—sending a one-word prompt through each provider's official CLI—and stays asleep otherwise.
+**AI subscription keepalive daemon** that starts each provider's next 5-hour session window when the previous one expires by sending a one-word prompt through its official CLI.
 
 | Provider | ID | Default model | Usage source |
 |---|---|---|---|
@@ -32,40 +30,41 @@ Prebuilt tarballs (`linux`/`darwin`, `amd64`/`arm64`) are on the [releases page]
 
 ## Commands
 
-```bash
-aisk accounts [--json]                  # list registered accounts
-aisk status [--json] [--no-probe]       # live usage, state, and next check/ping
-aisk ping claude:work [--dry-run]       # check and ping if due (--force overrides active window/hours)
-aisk pause claude:work                  # pause automatic pings (aisk resume to undo)
-aisk rename claude:work job             # rename within provider (keeps login, Keychain item & state)
-aisk remove claude:work [--purge]       # unregister (--purge deletes managed login & state)
-aisk doctor [--json]                    # check CLI, login expiry, resolved model, and usage API
-aisk run [--http [-p 9878] [--live-usage]]
-aisk completion <bash|zsh|fish>         # shell completions
-```
+| Command | Purpose |
+|---|---|
+| `aisk accounts [--json]` | List registered accounts |
+| `aisk status [--json] [--no-probe]` | Live usage, state, and next check/ping |
+| `aisk ping claude:work [--dry-run]` | Check and ping if due (`--force` overrides active window/hours) |
+| `aisk pause claude:work` | Pause automatic pings (`aisk resume` to undo) |
+| `aisk rename claude:work job` | Rename within provider (keeps login, Keychain item, and state) |
+| `aisk remove claude:work [--purge]` | Unregister (`--purge` deletes managed login and state) |
+| `aisk doctor [--json]` | Check CLI, login expiry, resolved model, and usage API |
+| `aisk run [--http [-p 9878] [--live-usage]]` | Start the keepalive daemon with optional HTTP server |
+| `aisk completion <shell>` | Generate shell completions for `bash`, `zsh`, or `fish` |
 
-CLI changes (`login`, `pause`, `resume`, `rename`, `remove`, `ping`) wake a running daemon immediately over its control socket—no restart needed. Run `aisk <command> --help` for full flags.
+CLI changes (`login`, `pause`, `resume`, `rename`, `remove`, `ping`) wake a running daemon immediately over its control socket; no restart needed. Run `aisk <command> --help` for full flags.
 
 ## Configuration
 
 Optional, at `~/.config/aisk/config.toml` (see [`packaging/config.example.toml`](packaging/config.example.toml)). Set `AISK_HOME` to keep config, data, and state under one directory.
 
-Highlights:
-
-- **Active hours** (`[engine.active_hours]` or per-account in `account.json`) — restrict automatic pings to your working hours and days (daytime or overnight, timezone-aware).
-- **Jitter & guardrails** — configurable boundary jitter (`15s` default), ping budget cap (`3` unconfirmed pings per window), and exponential failure backoff.
-- **HTTP server & metrics** — `/livez`, `/healthz`, `/status`, `/metrics` (or `node_exporter` textfile), optional `/usage`, loopback DNS-rebinding protection, and optional Bearer auth.
+| Setting | Behavior |
+|---|---|
+| `[engine.active_hours]` | Restrict automatic pings to working hours and days (daytime or overnight, timezone-aware); also per-account in `account.json` |
+| `[engine]` `jitter`, `max_pings_per_window` | Boundary jitter (`15s` default), unconfirmed ping budget cap (`3` per window), and exponential failure backoff |
+| `[http]`, `[metrics]` | `/livez`, `/healthz`, `/status`, `/metrics` (or `node_exporter` textfile), optional `/usage`, loopback DNS-rebinding protection, and optional Bearer auth |
 
 ## Documentation
 
-- [**Providers**](docs/providers.md) — managed vs. adopted logins, isolation, model aliases, macOS Keychain handling, and login lifetimes
-- [**How It Works**](docs/how-it-works.md) — window state machine, confirmation checks, guardrails, active hours, and on-disk layout
-- [**HTTP API & Metrics**](docs/http-and-metrics.md) — endpoints, live usage caching, security, Prometheus metrics, and alert rules
+- [**Providers**](docs/providers.md): managed vs. adopted logins, isolation, model aliases, macOS Keychain handling, and login lifetimes
+- [**How It Works**](docs/how-it-works.md): window state machine, confirmation checks, guardrails, active hours, and on-disk layout
+- [**HTTP API**](docs/http-api.md): endpoints, live usage caching, security, and example requests
+- [**Metrics**](docs/metrics.md): Prometheus gauges, counters, textfile output, and suggested alert rules
 
 ## Notes
 
 - Usage endpoints are undocumented and may change; `aisk doctor` and `aisk_probe_success` surface breakage immediately.
-- Pings always go through each provider's official CLI—`aisk` never calls model APIs directly with subscription tokens.
+- Pings always go through each provider's official CLI; `aisk` never calls model APIs directly with subscription tokens.
 - Review your provider's terms for automated usage and multiple accounts.
 
 ## Development

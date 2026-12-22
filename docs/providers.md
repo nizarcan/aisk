@@ -1,6 +1,6 @@
 # Providers
 
-`aisk` identifies every account as `provider:name` (for example `claude:work`). It never copies or writes provider credentials itself—each account either uses a **managed** login created inside `aisk`'s data directory, or **adopts** an existing login that the provider CLI already maintains.
+`aisk` identifies every account as `provider:name` (for example `claude:work`). It never copies or writes provider credentials itself: each account either uses a **managed** login created inside `aisk`'s data directory, or **adopts** an existing login that the provider CLI already maintains.
 
 ## Overview
 
@@ -50,10 +50,10 @@ On macOS, Claude Code stores managed logins in the Keychain under a service name
 
 Full model IDs are always used verbatim. Bare aliases automatically track the cheapest current model without config edits (resolved results are cached in memory and invalidated on ping failure; `aisk doctor` always resolves live):
 
-- **Claude (`haiku`)** — resolved directly by Claude Code.
-- **Codex (`luna`, `sol`, ...)** — resolved from `codex debug models` to the newest listed, non-retiring `gpt-<version>-<family>` (e.g. `luna -> gpt-6-luna`).
-- **Antigravity (`hydrogen`, `carbon`, `neon`)** — resolved from `agy models` to the newest `gemini-<version>-<family>-low` (lowest effort tier). Selecting a `claude-*` or `gpt-*` model tracks the third-party `3p-5h` quota bucket instead of `gemini-5h`.
-- **OpenCode Go (`cheapest`)** — intersects `opencode models` with pricing from [models.dev](https://models.dev) (compact section cached locally for 24h, stale copy used offline), skips deprecated, `$0`, `-free`, and `-contributor` models, and ranks by estimated ping cost. If a model is refused by workspace policy, `aisk` falls through to the next cheapest (up to three).
+- **Claude (`haiku`)**: resolved directly by Claude Code.
+- **Codex (`luna`, `sol`, ...)**: resolved from `codex debug models` to the newest listed, non-retiring `gpt-<version>-<family>` (e.g. `luna -> gpt-6-luna`).
+- **Antigravity (`hydrogen`, `carbon`, `neon`)**: resolved from `agy models` to the newest `gemini-<version>-<family>-low` (lowest effort tier). Selecting a `claude-*` or `gpt-*` model tracks the third-party `3p-5h` quota bucket instead of `gemini-5h`.
+- **OpenCode Go (`cheapest`)**: intersects `opencode models` with pricing from [models.dev](https://models.dev) (compact section cached locally for 24h, stale copy used offline), skips deprecated, `$0`, `-free`, and `-contributor` models, and ranks by estimated ping cost. If a model is refused by workspace policy, `aisk` falls through to the next cheapest (up to three).
 
 ## Login Lifetimes
 

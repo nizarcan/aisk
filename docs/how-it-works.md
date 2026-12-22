@@ -19,17 +19,17 @@ On each check, `aisk` reads the provider's session window and classifies it:
 
 After a ping, `aisk` re-reads the usage endpoint (retrying briefly if the endpoint lags):
 
-- **Non-zero usage** — immediately marked **confirmed**.
-- **Still 0%** — could be an anchored window (e.g., Codex reports whole percents) or a projection. `aisk` re-checks once the two can be distinguished: **15 minutes later** for Codex, OpenCode Go, and Antigravity, or **just past the next full hour** for Claude (which floors window ends to the hour). If the reset timestamp stayed put, the window is confirmed; if it drifted, `aisk` treats it as unanchored and tries again.
+- **Non-zero usage**: immediately marked **confirmed**.
+- **Still 0%**: could be an anchored window (e.g., Codex reports whole percents) or a projection. `aisk` re-checks once the two can be distinguished: **15 minutes later** for Codex, OpenCode Go, and Antigravity, or **just past the next full hour** for Claude (which floors window ends to the hour). If the reset timestamp stayed put, the window is confirmed; if it drifted, `aisk` treats it as unanchored and tries again.
 
 ## Guardrails
 
-- **Ping budget** — at most `engine.max_pings_per_window` (default `3`) unconfirmed pings per 5-hour period, regardless of what the usage endpoint reports.
-- **Limit awareness** — never pings while a provider reports the window limit as reached.
-- **Exponential backoff** — failing usage checks back off `2m -> 30m`; failing pings back off `5m -> 60m`.
-- **Boundary jitter** — adds `[0, engine.jitter)` (default `15s`) past window boundaries so aligned accounts do not fire simultaneously.
-- **Expired access tokens** — treated as routine, not a failure. For Claude, `aisk` asks Claude Code to renew silently via `claude auth status --text` (no model call, no quota). Otherwise, `aisk` trusts the last known window until it ends and lets the next ping renew the token.
-- **Crash-safe state** — account metadata and state files are written via fsynced atomic renames; corrupt state files are backed up to `state.json.corrupt` instead of wedging the account.
+- **Ping budget**: at most `engine.max_pings_per_window` (default `3`) unconfirmed pings per 5-hour period, regardless of what the usage endpoint reports.
+- **Limit awareness**: never pings while a provider reports the window limit as reached.
+- **Exponential backoff**: failing usage checks back off `2m -> 30m`; failing pings back off `5m -> 60m`.
+- **Boundary jitter**: adds `[0, engine.jitter)` (default `15s`) past window boundaries so aligned accounts do not fire simultaneously.
+- **Expired access tokens**: treated as routine, not a failure. For Claude, `aisk` asks Claude Code to renew silently via `claude auth status --text` (no model call, no quota). Otherwise, `aisk` trusts the last known window until it ends and lets the next ping renew the token.
+- **Crash-safe state**: account metadata and state files are written via fsynced atomic renames; corrupt state files are backed up to `state.json.corrupt` instead of wedging the account.
 
 ## Active Hours
 
