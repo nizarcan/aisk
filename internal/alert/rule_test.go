@@ -1,6 +1,7 @@
 package alert
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +47,8 @@ func TestRuleAdvance(t *testing.T) {
 	win := func(end time.Time, used float64, limited bool) window.Window {
 		return window.Window{Name: "weekly", ResetsAt: end, UsedPercent: used, HasUsed: true, Limited: limited}
 	}
-	defaults := Rule{Thresholds: []int{80, 95}}
+	weekly := []string{"weekly"}
+	defaults := Rules{{Windows: weekly, Thresholds: []int{80, 95}, Mention: []string{"alice", "bob"}}}
 	type step struct {
 		at     time.Time
 		window window.Window
@@ -55,20 +57,20 @@ func TestRuleAdvance(t *testing.T) {
 	}
 	cases := []struct {
 		name  string
-		rule  Rule
+		rules Rules
 		steps []step
 	}{
 		{
-			name: "below all thresholds is silent",
-			rule: defaults,
+			name:  "below all thresholds is silent",
+			rules: defaults,
 			steps: []step{
 				{base, win(end1, 50, false), false, mark{}},
 				{base.Add(10 * time.Minute), win(end1, 79.9, false), false, mark{}},
 			},
 		},
 		{
-			name: "crossing alerts once then next threshold",
-			rule: defaults,
+			name:  "crossing alerts once then next threshold",
+			rules: defaults,
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 80, false), true, mark{end1, 80}},
 				{base.Add(time.Hour + 5*time.Minute), win(end1, 84, false), false, mark{end1, 80}},
@@ -77,16 +79,16 @@ func TestRuleAdvance(t *testing.T) {
 			},
 		},
 		{
-			name: "jump past several alerts once with highest",
-			rule: defaults,
+			name:  "jump past several alerts once with highest",
+			rules: defaults,
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 97, false), true, mark{end1, 95}},
 				{base.Add(time.Hour + 5*time.Minute), win(end1, 97, false), false, mark{end1, 95}},
 			},
 		},
 		{
-			name: "limited alerts at 100",
-			rule: defaults,
+			name:  "limited alerts at 100",
+			rules: defaults,
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 85, false), true, mark{end1, 80}},
 				{base.Add(time.Hour + 5*time.Minute), win(end1, 85, true), true, mark{end1, 100}},
@@ -94,8 +96,8 @@ func TestRuleAdvance(t *testing.T) {
 			},
 		},
 		{
-			name: "dip and re-cross within same window is silent",
-			rule: defaults,
+			name:  "dip and re-cross within same window is silent",
+			rules: defaults,
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 85, false), true, mark{end1, 80}},
 				{base.Add(time.Hour + 5*time.Minute), win(end1, 60, false), false, mark{end1, 80}},
@@ -103,24 +105,24 @@ func TestRuleAdvance(t *testing.T) {
 			},
 		},
 		{
-			name: "end jitter under two minutes is same window",
-			rule: defaults,
+			name:  "end jitter under two minutes is same window",
+			rules: defaults,
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 85, false), true, mark{end1, 80}},
 				{base.Add(time.Hour + 5*time.Minute), win(endJitter, 85, false), false, mark{end1, 80}},
 			},
 		},
 		{
-			name: "new window after old end alerts again",
-			rule: defaults,
+			name:  "new window after old end alerts again",
+			rules: defaults,
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 85, false), true, mark{end1, 80}},
 				{end1.Add(time.Minute), win(end2, 85, false), true, mark{end2, 80}},
 			},
 		},
 		{
-			name: "early reset re-arms",
-			rule: defaults,
+			name:  "early reset re-arms",
+			rules: defaults,
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 85, false), true, mark{end1, 80}},
 				{base.Add(time.Hour + 10*time.Minute), win(endMoved, 30, false), false, mark{}},
@@ -128,16 +130,16 @@ func TestRuleAdvance(t *testing.T) {
 			},
 		},
 		{
-			name: "moved end with same level is silent before old end",
-			rule: defaults,
+			name:  "moved end with same level is silent before old end",
+			rules: defaults,
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 85, false), true, mark{end1, 80}},
 				{base.Add(time.Hour + 10*time.Minute), win(endMoved, 85, false), false, mark{end1, 80}},
 			},
 		},
 		{
-			name: "zero or past resets is silent",
-			rule: defaults,
+			name:  "zero or past resets is silent",
+			rules: defaults,
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 85, false), true, mark{end1, 80}},
 				{base.Add(time.Hour + 5*time.Minute), win(time.Time{}, 99, true), false, mark{end1, 80}},
@@ -145,8 +147,8 @@ func TestRuleAdvance(t *testing.T) {
 			},
 		},
 		{
-			name: "empty thresholds alerts only at limit",
-			rule: Rule{},
+			name:  "empty thresholds alerts only at limit",
+			rules: Rules{{Windows: weekly}},
 			steps: []step{
 				{base.Add(time.Hour), win(end1, 90, false), false, mark{}},
 				{base.Add(time.Hour + 5*time.Minute), win(end1, 100, false), false, mark{}},
@@ -159,12 +161,59 @@ func TestRuleAdvance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			last := mark{}
 			for i, st := range tc.steps {
-				next, due := tc.rule.advance(last, st.window, st.at)
+				next, _, due := tc.rules.advance(last, st.window, st.at)
 				if due != st.due {
 					t.Fatalf("step %d: due=%v, want %v", i, due, st.due)
 				}
 				if next.Level != st.want.Level || !next.ResetsAt.Equal(st.want.ResetsAt) {
 					t.Fatalf("step %d: mark=%+v, want %+v", i, next, st.want)
+				}
+				last = next
+			}
+		})
+	}
+}
+
+func TestRulesMention(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	weekly := []string{"weekly"}
+	both := Rule{Windows: weekly, Thresholds: []int{80, 95}, Mention: []string{"alice", "bob"}}
+	bobEarly := Rule{Windows: weekly, Thresholds: []int{50}, Mention: []string{"bob"}}
+	aliceLate := Rule{Windows: weekly, Thresholds: []int{80}, Mention: []string{"alice"}}
+	otherWindow := Rule{Windows: []string{"monthly"}, Thresholds: []int{10}, Mention: []string{"carol"}}
+	type step struct {
+		used    float64
+		limited bool
+		want    string // mentions, "-" when no alert is due
+	}
+	for _, tc := range []struct {
+		name  string
+		rules Rules
+		steps []step
+	}{
+		{"early threshold tags only its people", Rules{both, bobEarly, otherWindow},
+			[]step{{40, false, "-"}, {50, false, "bob"}, {60, false, "-"}, {80, false, "alice bob"}, {95, false, "alice bob"}, {100, true, "alice bob"}}},
+		{"rule order does not matter", Rules{bobEarly, both},
+			[]step{{55, false, "bob"}, {81, false, "alice bob"}}},
+		{"a jump tags everyone it passed", Rules{aliceLate, bobEarly},
+			[]step{{85, false, "alice bob"}, {90, false, "-"}}},
+		{"a later threshold skips people already told", Rules{aliceLate, bobEarly},
+			[]step{{50, false, "bob"}, {80, false, "alice"}}},
+		{"the limit tags every rule of the window", Rules{aliceLate, bobEarly, otherWindow},
+			[]step{{85, false, "alice bob"}, {100, true, "alice bob"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			last := mark{}
+			for i, st := range tc.steps {
+				w := window.Window{Name: "weekly", ResetsAt: now.Add(time.Hour), UsedPercent: st.used, HasUsed: true, Limited: st.limited}
+				next, mention, due := tc.rules.advance(last, w, now)
+				got := "-"
+				if due {
+					slices.Sort(mention)
+					got = strings.Join(mention, " ")
+				}
+				if got != st.want {
+					t.Fatalf("step %d at %v%%: tagged %q, want %q", i, st.used, got, st.want)
 				}
 				last = next
 			}

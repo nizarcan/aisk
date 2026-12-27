@@ -11,11 +11,18 @@ Add an `[alerts]` section to `~/.config/aisk/config.toml`. Accounts are opted in
 webhook_url_file = "~/.config/aisk/alerts.webhook"
 interval = "1m"
 
-[alerts.accounts."claude:work"]
+[[alerts.accounts."claude:work"]]
 windows = ["five_hour", "seven_day"]
 thresholds = [80, 95]
-mention = ["alice"]
+mention = ["alice", "bob"]
+
+[[alerts.accounts."claude:work"]]   # optional further rules
+windows = ["five_hour"]
+thresholds = [50]
+mention = ["bob"]
 ```
+
+An account can have several rules. Here `five_hour` tags only bob at 50%, and both at 80%, 95% and the limit.
 
 Store the webhook URL in a `0600` file and test it with the same JSON body `aisk` sends:
 
@@ -35,9 +42,9 @@ Alerts run in `aisk run` whether or not HTTP is enabled. Restart the daemon afte
 |---|---|---|---|
 | `webhook_url_file` | none | File holding the webhook URL | Required when any account is listed; `http(s)` URL; `~` expanded |
 | `interval` | `1m` | How often each opted-in account is read | At least `30s` |
-| `accounts.<id>.windows` | none | Provider window names to alert on | At least one; a missing window fails the check |
-| `accounts.<id>.thresholds` | `[80, 95]` | Used percentages that trigger alerts | Integers `1`-`99`; reaching the limit always alerts |
-| `accounts.<id>.mention` | none | Mattermost usernames tagged in the message | Lowercase `[a-z0-9._-]+`, no `@` |
+| `accounts.<id>[].windows` | none | Provider window names to alert on | At least one; a missing window fails the check |
+| `accounts.<id>[].thresholds` | `[80, 95]` | Used percentages that trigger alerts | Integers `1`-`99`; reaching the limit always alerts |
+| `accounts.<id>[].mention` | none | Mattermost usernames tagged in the message | Lowercase `[a-z0-9._-]+`, no `@` |
 
 `accounts` keys are full account IDs (`provider:name`). `[http] probe_timeout` bounds every live read, including alert reads.
 
@@ -63,7 +70,8 @@ The payload is `{"text": "..."}` in Markdown; mentions render as `@username` and
 
 ## Behavior
 
-- Each threshold alerts once per window; when several are crossed in one check, only the highest alert is sent.
+- Each threshold alerts once per window. When one check crosses several, a single alert is sent.
+- An alert tags the people of every rule that reached a new threshold or the limit.
 - Reaching a window's limit always alerts, even without a matching threshold.
 - When the window resets, the thresholds re-arm.
 - Sent marks live in each account's state directory as `alerts.json` (separate from `state.json`) and survive restarts.

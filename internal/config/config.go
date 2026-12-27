@@ -59,7 +59,7 @@ type Alerts struct {
 	// Interval is how often each opted-in account's usage is read.
 	Interval Duration `toml:"interval"`
 	// Accounts is keyed by account ID ("claude:work").
-	Accounts map[string]alert.Rule `toml:"accounts"`
+	Accounts map[string]alert.Rules `toml:"accounts"`
 }
 
 // Default HTTP settings.
@@ -188,16 +188,17 @@ func (al *Alerts) load() error {
 	if len(al.Accounts) == 0 {
 		return nil
 	}
-	for id, rule := range al.Accounts {
+	for id, rules := range al.Accounts {
 		if _, _, err := account.ParseID(id); err != nil {
 			return fmt.Errorf("accounts: %w", err)
 		}
-		if rule.Thresholds == nil {
-			rule.Thresholds = alert.DefaultThresholds
-			al.Accounts[id] = rule
-		}
-		if err := rule.Validate(); err != nil {
-			return fmt.Errorf("accounts.%q: %w", id, err)
+		for i := range rules {
+			if rules[i].Thresholds == nil {
+				rules[i].Thresholds = alert.DefaultThresholds
+			}
+			if err := rules[i].Validate(); err != nil {
+				return fmt.Errorf("accounts.%q: %w", id, err)
+			}
 		}
 	}
 	if al.WebhookURLFile == "" {

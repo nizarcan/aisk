@@ -26,7 +26,7 @@ const maxRetry = 10 * time.Minute
 // Options configure a Monitor.
 type Options struct {
 	// Rules holds the opted-in accounts, keyed by account ID.
-	Rules map[string]Rule
+	Rules map[string]Rules
 	// Interval is how often each of them is read.
 	Interval time.Duration
 	Reader   *live.Reader
@@ -76,8 +76,8 @@ func (m *Monitor) Health() map[string]bool {
 // Run watches every account until ctx ends.
 func (m *Monitor) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	for id, rule := range m.opts.Rules {
-		w := &watcher{Monitor: m, id: id, rule: rule}
+	for id, rules := range m.opts.Rules {
+		w := &watcher{Monitor: m, id: id, rules: rules}
 		wg.Go(func() { w.run(ctx) })
 	}
 	wg.Wait()
@@ -92,8 +92,8 @@ func (m *Monitor) setHealth(id string, ok bool) {
 // watcher watches one account.
 type watcher struct {
 	*Monitor
-	id   string
-	rule Rule
+	id    string
+	rules Rules
 	// sent is the last alert per window name, loaded by the first check.
 	sent map[string]mark
 }
@@ -153,16 +153,16 @@ func (w *watcher) check(ctx context.Context) error {
 	reported := slices.Collect(res.Usage.All())
 	var errs []error
 	changed := false
-	for _, name := range w.rule.Windows {
+	for _, name := range w.rules.windows() {
 		i := slices.IndexFunc(reported, func(win window.Window) bool { return win.Name == name })
 		if i < 0 {
 			errs = append(errs, fmt.Errorf("%s reports no window %q", w.id, name))
 			continue
 		}
 		win, now, last := reported[i], w.opts.Now(), w.sent[name]
-		next, due := w.rule.advance(last, win, now)
+		next, mention, due := w.rules.advance(last, win, now)
 		if due {
-			if err := w.opts.Send(ctx, message(w.id, win, w.rule.Mention, now)); err != nil {
+			if err := w.opts.Send(ctx, message(w.id, win, mention, now)); err != nil {
 				errs = append(errs, err)
 				continue
 			}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -121,15 +122,20 @@ func TestLoadAlertsParse(t *testing.T) {
 webhook_url_file = "` + hook + `"
 interval = "2m"
 
-[alerts.accounts."opencode-go:personal"]
+[[alerts.accounts."opencode-go:personal"]]
 windows = ["weekly", "five_hour"]
 thresholds = [80, 95]
 mention = ["alice", "bob"]
 
-[alerts.accounts."fake:omitted"]
+[[alerts.accounts."opencode-go:personal"]]
+windows = ["five_hour"]
+thresholds = [50]
+mention = ["bob"]
+
+[[alerts.accounts."fake:omitted"]]
 windows = ["weekly"]
 
-[alerts.accounts."fake:empty"]
+[[alerts.accounts."fake:empty"]]
 windows = ["weekly"]
 thresholds = []
 `
@@ -147,22 +153,16 @@ thresholds = []
 	if al.WebhookURLFile != hook || al.WebhookURL != "https://mm.example.com/hooks/abc" {
 		t.Fatalf("webhook file=%q url=%q", al.WebhookURLFile, al.WebhookURL)
 	}
-	if len(al.Accounts) != 3 {
-		t.Fatalf("accounts=%v", al.Accounts)
+	want := map[string]alert.Rules{
+		"opencode-go:personal": {
+			{Windows: []string{"weekly", "five_hour"}, Thresholds: []int{80, 95}, Mention: []string{"alice", "bob"}},
+			{Windows: []string{"five_hour"}, Thresholds: []int{50}, Mention: []string{"bob"}},
+		},
+		"fake:omitted": {{Windows: []string{"weekly"}, Thresholds: alert.DefaultThresholds}},
+		"fake:empty":   {{Windows: []string{"weekly"}, Thresholds: []int{}}},
 	}
-	personal, ok := al.Accounts["opencode-go:personal"]
-	if !ok || !slices.Equal(personal.Windows, []string{"weekly", "five_hour"}) ||
-		!slices.Equal(personal.Thresholds, []int{80, 95}) ||
-		!slices.Equal(personal.Mention, []string{"alice", "bob"}) {
-		t.Fatalf("personal rule=%+v ok=%v", personal, ok)
-	}
-	omitted, ok := al.Accounts["fake:omitted"]
-	if !ok || !slices.Equal(omitted.Thresholds, alert.DefaultThresholds) {
-		t.Fatalf("omitted thresholds=%v ok=%v", omitted.Thresholds, ok)
-	}
-	empty, ok := al.Accounts["fake:empty"]
-	if !ok || empty.Thresholds == nil || len(empty.Thresholds) != 0 {
-		t.Fatalf("explicit empty thresholds=%#v ok=%v", empty.Thresholds, ok)
+	if !reflect.DeepEqual(al.Accounts, want) {
+		t.Fatalf("accounts=%+v, want %+v", al.Accounts, want)
 	}
 }
 
@@ -178,7 +178,7 @@ func TestLoadAlertsDefaults(t *testing.T) {
 [alerts]
 webhook_url_file = "` + hook + `"
 
-[alerts.accounts."fake:a"]
+[[alerts.accounts."fake:a"]]
 windows = ["weekly"]
 `
 	if err := os.WriteFile(cfgFile, []byte(raw), 0o600); err != nil {
@@ -191,9 +191,9 @@ windows = ["weekly"]
 	if cfg.Alerts.Interval.Duration != time.Minute {
 		t.Fatalf("default interval=%v", cfg.Alerts.Interval.Duration)
 	}
-	rule, ok := cfg.Alerts.Accounts["fake:a"]
-	if !ok || !slices.Equal(rule.Thresholds, alert.DefaultThresholds) {
-		t.Fatalf("rule=%+v ok=%v", rule, ok)
+	rules := cfg.Alerts.Accounts["fake:a"]
+	if len(rules) != 1 || !slices.Equal(rules[0].Thresholds, alert.DefaultThresholds) {
+		t.Fatalf("rules=%+v", rules)
 	}
 }
 
@@ -249,7 +249,7 @@ func TestLoadAlertsErrors(t *testing.T) {
 			body: `[alerts]
 webhook_url_file = "@HOOK@"
 
-[alerts.accounts."NoColon"]
+[[alerts.accounts."NoColon"]]
 windows = ["weekly"]
 `,
 			wantErr: "invalid account id",
@@ -259,7 +259,7 @@ windows = ["weekly"]
 			body: `[alerts]
 webhook_url_file = "@HOOK@"
 
-[alerts.accounts."fake:a"]
+[[alerts.accounts."fake:a"]]
 thresholds = [80]
 `,
 			wantErr: "windows",
@@ -269,7 +269,7 @@ thresholds = [80]
 			body: `[alerts]
 webhook_url_file = "@HOOK@"
 
-[alerts.accounts."fake:a"]
+[[alerts.accounts."fake:a"]]
 windows = ["weekly"]
 thresholds = [100]
 `,
@@ -280,17 +280,31 @@ thresholds = [100]
 			body: `[alerts]
 webhook_url_file = "@HOOK@"
 
-[alerts.accounts."fake:a"]
+[[alerts.accounts."fake:a"]]
 windows = ["weekly"]
 mention = ["@alice"]
 `,
 			wantErr: "mention",
 		},
 		{
+			name: "bad second rule",
+			body: `[alerts]
+webhook_url_file = "@HOOK@"
+
+[[alerts.accounts."fake:a"]]
+windows = ["weekly"]
+
+[[alerts.accounts."fake:a"]]
+windows = ["weekly"]
+thresholds = [0]
+`,
+			wantErr: "thresholds",
+		},
+		{
 			name: "missing webhook_url_file",
 			body: `[alerts]
 
-[alerts.accounts."fake:a"]
+[[alerts.accounts."fake:a"]]
 windows = ["weekly"]
 `,
 			wantErr: "webhook_url_file",
@@ -300,7 +314,7 @@ windows = ["weekly"]
 			body: `[alerts]
 webhook_url_file = "@DIR@"
 
-[alerts.accounts."fake:a"]
+[[alerts.accounts."fake:a"]]
 windows = ["weekly"]
 `,
 			wantErr: "webhook_url_file",
@@ -310,7 +324,7 @@ windows = ["weekly"]
 			body: `[alerts]
 webhook_url_file = "@BAD@"
 
-[alerts.accounts."fake:a"]
+[[alerts.accounts."fake:a"]]
 windows = ["weekly"]
 `,
 			wantErr:   "not an http(s) URL",
@@ -328,7 +342,7 @@ interval = "29s"
 			body: `[alerts]
 webhook_url_file = "@HOOK@"
 
-[alerts.accounts."fake:a"]
+[[alerts.accounts."fake:a"]]
 windows = ["weekly"]
 bogus = true
 `,

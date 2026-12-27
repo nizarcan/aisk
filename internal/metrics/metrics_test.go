@@ -120,7 +120,7 @@ func TestRenderCountersAndDurations(t *testing.T) {
 func TestRenderAlertHealth(t *testing.T) {
 	t.Setenv("AISK_HOME", t.TempDir())
 	e := engine.New(engine.Options{})
-	rules := map[string]alert.Rule{
+	rules := map[string]alert.Rules{
 		"fake:bad":  {},
 		"fake:good": {},
 	}

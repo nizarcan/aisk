@@ -113,7 +113,7 @@ func (tm *testMonitor) watcher(rule Rule) *watcher {
 		providerFn = func(string) (provider.Provider, error) { return tm.prov, nil }
 	}
 	m := NewMonitor(Options{
-		Rules:    map[string]Rule{"fake:a": rule},
+		Rules:    map[string]Rules{"fake:a": {rule}},
 		Interval: time.Minute,
 		Reader:   live.NewReader(context.Background(), live.Options{Timeout: time.Second}),
 		Send: func(ctx context.Context, text string) error {
@@ -130,7 +130,7 @@ func (tm *testMonitor) watcher(rule Rule) *watcher {
 		Account:  accountFn,
 		Provider: providerFn,
 	})
-	return &watcher{Monitor: m, id: "fake:a", rule: rule}
+	return &watcher{Monitor: m, id: "fake:a", rules: Rules{rule}}
 }
 
 func (tm *testMonitor) sent() []string {
@@ -395,7 +395,7 @@ func TestRunBackoff(t *testing.T) {
 				var calls atomic.Int32
 				rule := Rule{Windows: []string{"weekly"}, Thresholds: []int{80, 95}}
 				m := NewMonitor(Options{
-					Rules:    map[string]Rule{"fake:a": rule},
+					Rules:    map[string]Rules{"fake:a": {rule}},
 					Interval: tc.interval,
 					Reader:   live.NewReader(context.Background(), live.Options{Timeout: time.Second}),
 					Send:     func(context.Context, string) error { return nil },
@@ -417,7 +417,7 @@ func TestRunBackoff(t *testing.T) {
 						return &fakeProv{usage: usage}, nil
 					},
 				})
-				w := &watcher{Monitor: m, id: "fake:a", rule: rule, sent: map[string]mark{}}
+				w := &watcher{Monitor: m, id: "fake:a", rules: Rules{rule}, sent: map[string]mark{}}
 				ctx, cancel := context.WithCancel(context.Background())
 				done := make(chan struct{})
 				go func() {

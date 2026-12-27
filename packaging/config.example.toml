@@ -46,7 +46,8 @@ probe_timeout = "10s"
 # # How often each opted-in account is read (minimum "30s").
 # interval = "1m"
 #
-# [alerts.accounts."claude:work"]
+# # Repeat this block for further rules, e.g. to tag others at other thresholds.
+# [[alerts.accounts."claude:work"]]
 # # Window names reported by the provider (see `aisk status`).
 # windows = ["five_hour", "seven_day"]
 # # Used percentages (1-99); reaching the limit always alerts.
