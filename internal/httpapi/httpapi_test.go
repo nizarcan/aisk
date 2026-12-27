@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/nizarcan/aisk/internal/account"
 	"github.com/nizarcan/aisk/internal/engine"
+	"github.com/nizarcan/aisk/internal/live"
 	"github.com/nizarcan/aisk/internal/provider"
 	"github.com/nizarcan/aisk/internal/state"
 	"github.com/nizarcan/aisk/internal/window"
@@ -61,32 +61,50 @@ func (f *fakeProv) Probe(ctx context.Context, a *account.Account) (*window.Usage
 	}, nil
 }
 
+type observedRead struct {
+	id  string
+	res live.Result
+}
+
 type fixture struct {
-	srv  *Server
-	eng  *engine.Engine
-	prov *fakeProv
+	srv    *Server
+	eng    *engine.Engine
+	prov   *fakeProv
+	reader *live.Reader
 	// override, when set, is served instead of prov.
 	override provider.Provider
-	logs     syncBuffer
+	observed []observedRead
 	clock    *time.Time
 	mu       sync.Mutex
 }
 
-func newFixture(t *testing.T, live bool, minInterval time.Duration, ids ...string) *fixture {
+func newFixture(t *testing.T, withLive bool, minInterval time.Duration, ids ...string) *fixture {
 	t.Helper()
 	t.Setenv("AISK_HOME", t.TempDir())
 	clock := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	fx := &fixture{prov: &fakeProv{err: map[string]error{}}, clock: &clock}
 	now := func() time.Time { fx.mu.Lock(); defer fx.mu.Unlock(); return *fx.clock }
 	fx.eng = engine.New(engine.Options{Now: now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	fx.reader = live.NewReader(context.Background(), live.Options{
+		Timeout: time.Second,
+		Now:     now,
+		Observe: func(id string, r live.Result) {
+			fx.mu.Lock()
+			fx.observed = append(fx.observed, observedRead{id: id, res: r})
+			fx.mu.Unlock()
+			if r.Err == nil {
+				fx.eng.ObserveUsage(id, r.Usage, r.At)
+			}
+		},
+	})
 	var accts []*account.Account
 	for _, id := range ids {
 		pv, name, _ := account.ParseID(id)
 		a := &account.Account{Provider: pv, Name: name}
 		accts = append(accts, a)
 	}
-	fx.srv = New(context.Background(), Options{
-		Engine: fx.eng, Version: "test", Logger: slog.New(slog.NewTextHandler(&fx.logs, nil)), LiveUsage: live, MinInterval: minInterval, ProbeTimeout: time.Second, Now: now,
+	opts := Options{
+		Engine: fx.eng, Version: "test", MinInterval: minInterval, Now: now,
 		Accounts: func() ([]*account.Account, error) { return accts, nil },
 		Provider: func(string) (provider.Provider, error) {
 			if fx.override != nil {
@@ -94,21 +112,19 @@ func newFixture(t *testing.T, live bool, minInterval time.Duration, ids ...strin
 			}
 			return fx.prov, nil
 		},
-	})
+	}
+	if withLive {
+		opts.Live = fx.reader
+	}
+	fx.srv = New(opts)
 	return fx
 }
 
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
+func (fx *fixture) observations() []observedRead {
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	return append([]observedRead(nil), fx.observed...)
 }
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
 
 func (fx *fixture) advance(d time.Duration) {
 	fx.mu.Lock()
@@ -231,8 +247,9 @@ func TestLiveReadRenewsExpiredToken(t *testing.T) {
 	if code := fx.get(t, "/usage/fake:a", &out); code != http.StatusOK || !out.OK || out.TokenExpired || len(out.Windows) == 0 {
 		t.Fatalf("code=%d out=%+v", code, out)
 	}
-	if logs := fx.logs.String(); !strings.Contains(logs, "renewed it") || !strings.Contains(logs, "account=fake:a") {
-		t.Fatalf("renewal not logged: %q", logs)
+	obs := fx.observations()
+	if len(obs) != 1 || obs[0].id != "fake:a" || !obs[0].res.Refreshed || obs[0].res.Err != nil {
+		t.Fatalf("observations %+v", obs)
 	}
 }
 
@@ -333,7 +350,7 @@ func TestStatusIncludesUsage(t *testing.T) {
 func TestAuthTokenAndLoopbackHostGuard(t *testing.T) {
 	t.Parallel()
 	eng := engine.New(engine.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	srv := New(context.Background(), Options{
+	srv := New(Options{
 		Engine:       eng,
 		Version:      "test",
 		AuthToken:    "secret-tok",
@@ -398,7 +415,7 @@ func TestLiveErrorsNotCachedAndFlightsEvicted(t *testing.T) {
 		t.Fatalf("expected uncached recovery, got code=%d out=%+v", code, out)
 	}
 	// Evict removes cached entry so next read is fresh.
-	fx.srv.Evict("fake:a")
+	fx.reader.Evict("fake:a")
 	if code := fx.get(t, "/usage/fake:a", &out); code != http.StatusOK || out.Cached {
 		t.Fatalf("expected fresh read after Evict, got code=%d out=%+v", code, out)
 	}

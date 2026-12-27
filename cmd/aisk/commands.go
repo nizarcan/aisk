@@ -19,6 +19,7 @@ import (
 	"github.com/nizarcan/aisk/internal/account"
 	"github.com/nizarcan/aisk/internal/engine"
 	"github.com/nizarcan/aisk/internal/httpapi"
+	"github.com/nizarcan/aisk/internal/live"
 	"github.com/nizarcan/aisk/internal/metrics"
 	"github.com/nizarcan/aisk/internal/paths"
 	"github.com/nizarcan/aisk/internal/provider"
@@ -894,17 +895,26 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		}
 	}
 
-	var srv *httpapi.Server
-	eng := engine.New(engine.Options{
+	var eng *engine.Engine
+	reader := live.NewReader(runCtx, live.Options{
+		Timeout: a.cfg.HTTP.ProbeTimeout.Duration,
+		Observe: func(id string, r live.Result) {
+			if r.Refreshed {
+				log.Info("access token was expired; renewed it", "account", id, "via", "live read")
+			}
+			if r.Err == nil {
+				eng.ObserveUsage(id, r.Usage, r.At)
+			}
+		},
+	})
+	eng = engine.New(engine.Options{
 		MaxPingsPerWindow: a.cfg.Engine.MaxPingsPerWindow,
 		MaxJitter:         a.cfg.Engine.Jitter.Duration,
 		ActiveHours:       a.cfg.Engine.ActiveHours,
 		Logger:            log,
 		OnUpdate:          triggerTextfile,
 		OnForget: func(id string) {
-			if srv != nil {
-				srv.Evict(id)
-			}
+			reader.Evict(id)
 			triggerTextfile()
 		},
 	})
@@ -933,16 +943,17 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		if err != nil {
 			return fmt.Errorf("http: %w", err)
 		}
-		srv = httpapi.New(runCtx, httpapi.Options{
+		httpOpts := httpapi.Options{
 			Engine:       eng,
 			Version:      version,
-			Logger:       log,
-			LiveUsage:    hs.live,
 			MinInterval:  a.cfg.HTTP.MinInterval.Duration,
-			ProbeTimeout: a.cfg.HTTP.ProbeTimeout.Duration,
 			AuthToken:    a.cfg.HTTP.AuthToken,
 			LoopbackOnly: loopback && a.cfg.HTTP.AuthToken == "",
-		})
+		}
+		if hs.live {
+			httpOpts.Live = reader
+		}
+		srv := httpapi.New(httpOpts)
 		log.Info("http listening", "addr", ln.Addr().String(), "live_usage", hs.live)
 		wg.Add(1)
 		go func() {

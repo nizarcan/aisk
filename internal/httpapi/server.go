@@ -8,7 +8,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/nizarcan/aisk/internal/account"
 	"github.com/nizarcan/aisk/internal/engine"
+	"github.com/nizarcan/aisk/internal/live"
 	"github.com/nizarcan/aisk/internal/metrics"
 	"github.com/nizarcan/aisk/internal/provider"
 )
@@ -24,13 +24,10 @@ import (
 type Options struct {
 	Engine  *engine.Engine
 	Version string
-	Logger  *slog.Logger
-	// LiveUsage enables /usage and /usage/{id}.
-	LiveUsage bool
+	// Live, when set, enables /usage and /usage/{id}.
+	Live *live.Reader
 	// MinInterval: a successful live read younger than this is reused (0 = never).
 	MinInterval time.Duration
-	// ProbeTimeout bounds one live read of one account.
-	ProbeTimeout time.Duration
 	// MaxConcurrency bounds concurrent live reads in /usage (default 8).
 	MaxConcurrency int
 	// AuthToken, when non-empty, requires `Authorization: Bearer <token>` on
@@ -51,18 +48,14 @@ type Options struct {
 type Server struct {
 	opts    Options
 	started time.Time
-	live    *liveReader
 	mux     *http.ServeMux
 	handler http.Handler
 }
 
-// New builds a server. ctx bounds live reads that outlive their request.
-func New(ctx context.Context, opts Options) *Server {
+// New builds a server.
+func New(opts Options) *Server {
 	if opts.Now == nil {
 		opts.Now = time.Now
-	}
-	if opts.Logger == nil {
-		opts.Logger = slog.Default()
 	}
 	if opts.Accounts == nil {
 		opts.Accounts = account.List
@@ -73,26 +66,10 @@ func New(ctx context.Context, opts Options) *Server {
 	if opts.Provider == nil {
 		opts.Provider = provider.Get
 	}
-	if opts.ProbeTimeout <= 0 {
-		opts.ProbeTimeout = 10 * time.Second
-	}
 	if opts.MaxConcurrency <= 0 {
 		opts.MaxConcurrency = 8
 	}
 	s := &Server{opts: opts, started: opts.Now(), mux: http.NewServeMux()}
-	s.live = &liveReader{
-		base: ctx, now: opts.Now, minInterval: opts.MinInterval, timeout: opts.ProbeTimeout,
-		flights: map[string]*flight{},
-		observe: func(id string, r liveResult) {
-			if r.refreshed {
-				opts.Logger.Info("access token was expired; renewed it", "account", id, "via", "live read")
-			}
-			if r.err == nil && opts.Engine != nil {
-				opts.Engine.ObserveUsage(id, r.usage, r.at)
-			}
-		},
-	}
-
 	s.mux.HandleFunc("GET /{$}", s.index)
 	s.mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -143,9 +120,6 @@ func isLoopbackHostHeader(hostport string) bool {
 // Handler is the router with security middleware applied.
 func (s *Server) Handler() http.Handler { return s.handler }
 
-// Evict removes cached live-usage state for a deleted or renamed account.
-func (s *Server) Evict(id string) { s.live.evict(id) }
-
 // Serve serves on ln until ctx ends.
 func Serve(ctx context.Context, ln net.Listener, h http.Handler) error {
 	srv := &http.Server{
@@ -180,7 +154,7 @@ func IsLoopback(host string) bool {
 
 func (s *Server) index(w http.ResponseWriter, _ *http.Request) {
 	eps := []string{"/livez", "/healthz", "/status", "/status/{provider:name}", "/metrics"}
-	if s.opts.LiveUsage {
+	if s.opts.Live != nil {
 		eps = append(eps, "/usage", "/usage/{provider:name}")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"name": "aisk", "version": s.opts.Version, "endpoints": eps})

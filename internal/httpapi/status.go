@@ -317,7 +317,7 @@ func (s *Server) statusAll(w http.ResponseWriter, _ *http.Request) {
 		StartedAt: s.started,
 		Heartbeat: hb,
 		Health:    overall.String(),
-		LiveUsage: s.opts.LiveUsage,
+		LiveUsage: s.opts.Live != nil,
 		Accounts:  accounts,
 	}
 	writeJSON(w, http.StatusOK, doc)

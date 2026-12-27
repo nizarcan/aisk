@@ -11,114 +11,7 @@ import (
 
 	"github.com/nizarcan/aisk/internal/account"
 	"github.com/nizarcan/aisk/internal/provider"
-	"github.com/nizarcan/aisk/internal/window"
 )
-
-type liveResult struct {
-	usage *window.Usage
-	err   error
-	at    time.Time // when the read finished
-	took  time.Duration
-	// refreshed: the read renewed an expired access token first.
-	refreshed bool
-}
-
-// flight is one read of one account; concurrent requests share it.
-type flight struct {
-	done chan struct{}
-	res  liveResult
-}
-
-// liveReader reads usage endpoints on demand. Requests for an account whose
-// read is in flight wait for that read instead of starting another, and a
-// successful finished read younger than minInterval is reused.
-type liveReader struct {
-	base        context.Context
-	now         func() time.Time
-	minInterval time.Duration
-	timeout     time.Duration
-	observe     func(id string, r liveResult)
-
-	mu      sync.Mutex
-	flights map[string]*flight
-}
-
-func (l *liveReader) evict(id string) {
-	l.mu.Lock()
-	delete(l.flights, id)
-	l.mu.Unlock()
-}
-
-// pruneLocked removes expired finished flights so removed/renamed accounts do
-// not accumulate in memory.
-func (l *liveReader) pruneLocked(now time.Time) {
-	for id, f := range l.flights {
-		select {
-		case <-f.done:
-			if l.minInterval <= 0 || f.res.err != nil || now.Sub(f.res.at) >= l.minInterval {
-				delete(l.flights, id)
-			}
-		default:
-		}
-	}
-}
-
-// read returns a live result for a; cached is true when a finished read was
-// reused. The read itself is bounded by the server's context and the probe
-// timeout, not by ctx, so a client that disconnects does not cancel it for
-// the requests sharing it.
-func (l *liveReader) read(ctx context.Context, a *account.Account, p provider.Provider) (res liveResult, cached bool, err error) {
-	id := a.ID()
-	l.mu.Lock()
-	now := l.now()
-	f := l.flights[id]
-	if f != nil {
-		select {
-		case <-f.done:
-			// Only reuse successful reads within minInterval; transient errors
-			// are not negative-cached.
-			if l.minInterval > 0 && f.res.err == nil && now.Sub(f.res.at) < l.minInterval {
-				l.mu.Unlock()
-				return f.res, true, nil
-			}
-			f = nil
-		default: // in flight: join it
-		}
-	}
-	if f == nil {
-		l.pruneLocked(now)
-		f = &flight{done: make(chan struct{})}
-		l.flights[id] = f
-		go func(f *flight) {
-			start := l.now()
-			pctx, cancel := context.WithTimeout(l.base, l.timeout)
-			u, refreshed, perr := provider.ProbeFresh(pctx, p, a)
-			cancel()
-			end := l.now()
-			f.res = liveResult{usage: u, err: perr, at: end, took: end.Sub(start), refreshed: refreshed}
-			// Observe before releasing the waiters, so what a read did
-			// (logs, /status) is in place when its response is sent.
-			if l.observe != nil {
-				l.observe(id, f.res)
-			}
-			close(f.done)
-			if l.minInterval <= 0 || perr != nil {
-				l.mu.Lock()
-				if l.flights[id] == f {
-					delete(l.flights, id)
-				}
-				l.mu.Unlock()
-			}
-		}(f)
-	}
-	l.mu.Unlock()
-	select {
-	case <-f.done:
-		return f.res, false, nil
-	case <-ctx.Done():
-		return liveResult{}, false, ctx.Err()
-	}
-}
 
 type liveAccount struct {
 	ID           string       `json:"id"`
@@ -147,20 +40,20 @@ func (s *Server) liveOne(ctx context.Context, a *account.Account) liveAccount {
 		out.Error = err.Error()
 		return out
 	}
-	res, cached, err := s.live.read(ctx, a, p)
+	res, cached, err := s.opts.Live.Read(ctx, a, p, s.opts.MinInterval)
 	if err != nil {
 		out.Error = err.Error()
 		return out
 	}
-	out.Cached, out.FetchedAt, out.TookMS = cached, res.at, res.took.Milliseconds()
-	if res.err == nil {
-		out.OK, out.Windows = true, windowsJSON(res.usage)
+	out.Cached, out.FetchedAt, out.TookMS = cached, res.At, res.Took.Milliseconds()
+	if res.Err == nil {
+		out.OK, out.Windows = true, windowsJSON(res.Usage)
 		return out
 	}
-	out.Error = res.err.Error()
-	if errors.Is(res.err, provider.ErrAuthExpired) {
+	out.Error = res.Err.Error()
+	if errors.Is(res.Err, provider.ErrAuthExpired) {
 		out.TokenExpired = true
-		out.Error = provider.ExpiredDetail(res.err)
+		out.Error = provider.ExpiredDetail(res.Err)
 	}
 	if s.opts.Engine != nil {
 		if sn, ok := s.opts.Engine.Snapshot(a.ID()); ok && sn.Usage != nil {
@@ -171,7 +64,7 @@ func (s *Server) liveOne(ctx context.Context, a *account.Account) liveAccount {
 }
 
 func (s *Server) liveEnabled(w http.ResponseWriter) bool {
-	if !s.opts.LiveUsage {
+	if s.opts.Live == nil {
 		writeError(w, http.StatusNotFound, "live usage is disabled; start the daemon with `aisk run --http --live-usage`")
 		return false
 	}
