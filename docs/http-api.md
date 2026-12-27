@@ -42,7 +42,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9878/healthz
 
 ### Live Usage (`/usage`)
 
-- Concurrent requests for the same account share one in-flight probe.
+- Concurrent reads for the same account, including alert checks, share one in-flight probe, bounded by `[http] probe_timeout` (default `10s`).
 - Successful reads younger than `[http] min_interval` (default `10s`; `0s` disables caching) are reused and marked `"cached": true`. Transient failures are not cached.
 - Expired Claude access tokens are renewed automatically during live reads. Failed entries include `error`, `token_expired` (when applicable), and the daemon's `last_known` report. `/usage` returns `502` only if every account failed.
 - Live reads refresh what `/status` and `/metrics` display without affecting keepalive decisions.

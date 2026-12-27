@@ -5,6 +5,7 @@ package metrics
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nizarcan/aisk/internal/alert"
 	"github.com/nizarcan/aisk/internal/engine"
 	"github.com/nizarcan/aisk/internal/fsutil"
 )
@@ -60,8 +62,9 @@ var labelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
 
 func esc(s string) string { return labelEscaper.Replace(s) }
 
-// Render produces the Prometheus exposition text.
-func Render(e *engine.Engine, version string) string {
+// Render produces the Prometheus exposition text. alerts is nil when no account
+// has alerts.
+func Render(e *engine.Engine, alerts *alert.Monitor, version string) string {
 	snaps, heartbeat := e.Snapshots()
 	now := e.Now()
 	slices.SortFunc(snaps, func(a, b engine.Snapshot) int { return cmp.Compare(a.Account.ID(), b.Account.ID()) })
@@ -95,6 +98,8 @@ func Render(e *engine.Engine, version string) string {
 	pingCostTotal := family{name: "aisk_ping_cost_usd_total", typ: typeCounter, help: "Cumulative API-equivalent cost of pings reported by the provider CLI."}
 	lastProbeDur := family{name: "aisk_last_probe_duration_seconds", typ: typeGauge, help: "Duration of the last usage check."}
 	lastPingDur := family{name: "aisk_last_ping_duration_seconds", typ: typeGauge, help: "Duration of the last ping."}
+
+	alertCheckOK := family{name: "aisk_alert_check_success", typ: typeGauge, help: "1 if the last usage alert check worked (usage read, windows found, alerts delivered)."}
 
 	buildInfo.add(`version="`+esc(version)+`"`, 1)
 	if !heartbeat.IsZero() {
@@ -187,6 +192,14 @@ func Render(e *engine.Engine, version string) string {
 		}
 	}
 
+	if alerts != nil {
+		health := alerts.Health()
+		for _, id := range slices.Sorted(maps.Keys(health)) {
+			prov, name, _ := strings.Cut(id, ":")
+			alertCheckOK.add(`provider="`+esc(prov)+`",account="`+esc(name)+`"`, b2f(health[id]))
+		}
+	}
+
 	fams := []*family{
 		&buildInfo, &hbFam, &acctInfo, &paused,
 		&probeOK, &lastProbeOK, &pingOK, &lastPing, &lastPingOK,
@@ -194,7 +207,7 @@ func Render(e *engine.Engine, version string) string {
 		&loginExpires, &tokenExpires, &subUntil,
 		&usageChecked, &usageUsed, &usageResets, &usageLimited,
 		&probesTotal, &pingsTotal, &refreshesTotal, &pingCostTotal,
-		&lastProbeDur, &lastPingDur,
+		&lastProbeDur, &lastPingDur, &alertCheckOK,
 	}
 
 	var b strings.Builder

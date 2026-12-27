@@ -53,6 +53,7 @@ Optional, at `~/.config/aisk/config.toml` (see [`packaging/config.example.toml`]
 | `[engine.active_hours]` | Restrict automatic pings to working hours and days (daytime or overnight, timezone-aware); also per-account in `account.json` |
 | `[engine]` `jitter`, `max_pings_per_window` | Boundary jitter (`15s` default), unconfirmed ping budget cap (`3` per window), and exponential failure backoff |
 | `[http]`, `[metrics]` | `/livez`, `/healthz`, `/status`, `/metrics` (or `node_exporter` textfile), optional `/usage`, loopback DNS-rebinding protection, and optional Bearer auth |
+| `[alerts]` | Opt-in per-account usage threshold and limit alerts posted to a Mattermost incoming webhook (`webhook_url_file`, `interval`) |
 
 ## Documentation
 
@@ -60,6 +61,7 @@ Optional, at `~/.config/aisk/config.toml` (see [`packaging/config.example.toml`]
 - [**How It Works**](docs/how-it-works.md): window state machine, confirmation checks, guardrails, active hours, and on-disk layout
 - [**HTTP API**](docs/http-api.md): endpoints, live usage caching, security, and example requests
 - [**Metrics**](docs/metrics.md): Prometheus gauges, counters, textfile output, and suggested alert rules
+- [**Alerts**](docs/alerts.md): usage threshold and limit alerts posted to a Mattermost webhook
 
 ## Notes
 

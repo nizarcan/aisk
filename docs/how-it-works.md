@@ -50,12 +50,13 @@ Overnight ranges (such as `from = "22:00"`, `to = "06:00"`) are supported. Outsi
 - One goroutine per account, coordinated under a single daemon lock (`$STATE_DIR/daemon.lock`).
 - CLI commands (`login`, `remove`, `rename`, `pause`, `resume`, `ping`) wake a running daemon immediately over its Unix control socket (`$STATE_DIR/aisk.sock`, mode `0600`). `SIGHUP` also triggers a rescan, with periodic rescans as a fallback.
 - `AISK_HOME` overrides XDG directories to root config, data, and state under one path.
+- Usage alerts run separately from keepalive decisions (see [Alerts](alerts.md)).
 
 ```text
 ~/.config/aisk/config.toml                                    optional global config
 ~/.local/share/aisk/accounts/<provider>/<name>/account.json   account metadata
 ~/.local/share/aisk/accounts/<provider>/<name>/home/          managed CLI home
 ~/.local/share/aisk/accounts/<provider>/<name>/secrets/       usage tokens (0600)
-~/.local/state/aisk/<provider>/<name>/                        state.json, paused, workdir
+~/.local/state/aisk/<provider>/<name>/                        state.json, alerts.json, paused, workdir
 ~/.local/state/aisk/aisk.sock                                 daemon control socket (0600)
 ```

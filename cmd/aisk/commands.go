@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/alert"
 	"github.com/nizarcan/aisk/internal/engine"
 	"github.com/nizarcan/aisk/internal/httpapi"
 	"github.com/nizarcan/aisk/internal/live"
@@ -923,10 +924,22 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		httpAddr = hs.addr
 	}
 	log.Info("aisk starting", "version", version, "data", layout.DataDir, "state", layout.StateDir,
-		"http", httpAddr, "live_usage", serveHTTP && hs.live, "metrics_textfile", a.cfg.Metrics.Textfile)
+		"http", httpAddr, "live_usage", serveHTTP && hs.live, "metrics_textfile", a.cfg.Metrics.Textfile,
+		"alert_accounts", len(a.cfg.Alerts.Accounts))
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 1)
+
+	var alerts *alert.Monitor
+	if len(a.cfg.Alerts.Accounts) > 0 {
+		alerts = alert.NewMonitor(alert.Options{
+			Rules:    a.cfg.Alerts.Accounts,
+			Interval: a.cfg.Alerts.Interval.Duration,
+			Reader:   reader,
+			Send:     alert.Webhook(a.cfg.Alerts.WebhookURL),
+			Logger:   log,
+		})
+	}
 
 	if serveHTTP {
 		if hs.legacy {
@@ -945,6 +958,7 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 		}
 		httpOpts := httpapi.Options{
 			Engine:       eng,
+			Alerts:       alerts,
 			Version:      version,
 			MinInterval:  a.cfg.HTTP.MinInterval.Duration,
 			AuthToken:    a.cfg.HTTP.AuthToken,
@@ -967,6 +981,10 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 				cancelRun()
 			}
 		}()
+	}
+
+	if alerts != nil {
+		wg.Go(func() { alerts.Run(runCtx) })
 	}
 
 	// Instant CLI wakeup socket + SIGHUP rescan trigger.
@@ -1003,7 +1021,7 @@ func (a *app) daemon(ctx context.Context, args []string) error {
 			if path == "" {
 				return
 			}
-			rendered := metrics.Render(eng, version)
+			rendered := metrics.Render(eng, alerts, version)
 			if rendered == lastWritten {
 				return
 			}

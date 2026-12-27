@@ -17,6 +17,7 @@ interval = "30s"
 | `aisk_account_info{model,adopted,plan}` | Registered account (always `1`) |
 | `aisk_paused` | `1` while paused |
 | `aisk_probe_success` | `1` if the last usage check succeeded |
+| `aisk_alert_check_success` | `1` if the last alert check succeeded (opted-in accounts only; see [Alerts](alerts.md)) |
 | `aisk_last_probe_success_timestamp_seconds` | Timestamp of last successful usage check |
 | `aisk_ping_success` | `1` if the last ping succeeded |
 | `aisk_last_ping_timestamp_seconds` | Timestamp of last ping attempt |
@@ -57,3 +58,4 @@ Exclude paused accounts with `unless on(provider, account) aisk_paused == 1`:
 - **Window overdue:** `time() - aisk_window_resets_timestamp_seconds > 1800`
 - **Budget exhausted:** `aisk_ping_budget_exhausted == 1`
 - **Login expiring soon:** `aisk_login_expires_timestamp_seconds - time() < 3 * 86400`
+- **Alert check failing:** `aisk_alert_check_success == 0` for `30m` (alerts run while paused, so do not exclude paused accounts here)

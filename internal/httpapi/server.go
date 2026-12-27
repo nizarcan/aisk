@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/alert"
 	"github.com/nizarcan/aisk/internal/engine"
 	"github.com/nizarcan/aisk/internal/live"
 	"github.com/nizarcan/aisk/internal/metrics"
@@ -24,6 +25,8 @@ import (
 type Options struct {
 	Engine  *engine.Engine
 	Version string
+	// Alerts, when set, adds the alert health to /metrics.
+	Alerts *alert.Monitor
 	// Live, when set, enables /usage and /usage/{id}.
 	Live *live.Reader
 	// MinInterval: a successful live read younger than this is reused (0 = never).
@@ -80,7 +83,7 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("GET /status/{id}", s.statusOne)
 	s.mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		_, _ = w.Write([]byte(metrics.Render(opts.Engine, opts.Version)))
+		_, _ = w.Write([]byte(metrics.Render(opts.Engine, opts.Alerts, opts.Version)))
 	})
 	s.mux.HandleFunc("GET /usage", s.usageAll)
 	s.mux.HandleFunc("GET /usage/{id}", s.usageOne)

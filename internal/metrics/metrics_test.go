@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -9,7 +10,9 @@ import (
 	"time"
 
 	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/alert"
 	"github.com/nizarcan/aisk/internal/engine"
+	"github.com/nizarcan/aisk/internal/live"
 	"github.com/nizarcan/aisk/internal/provider"
 	_ "github.com/nizarcan/aisk/internal/provider/claude"
 	"github.com/nizarcan/aisk/internal/state"
@@ -32,7 +35,7 @@ func TestRender(t *testing.T) {
 		},
 		UsageAt: time.Unix(1796500000, 0),
 	})
-	out := Render(e, "v0.1.0")
+	out := Render(e, nil, "v0.1.0")
 	if strings.Contains(out, "aisk_login_expires_timestamp_seconds{") {
 		t.Error("no credentials file: login expiry must be omitted")
 	}
@@ -98,7 +101,7 @@ func TestRenderCountersAndDurations(t *testing.T) {
 	if _, err := e.Step(context.Background(), a, &counterProv{}, false); err != nil {
 		t.Fatal(err)
 	}
-	out := Render(e, "v1.0.0")
+	out := Render(e, nil, "v1.0.0")
 	for _, want := range []string{
 		"# TYPE aisk_probes_total counter",
 		`aisk_probes_total{provider="counterprov",account="one",outcome="ok"} 1`,
@@ -107,6 +110,60 @@ func TestRenderCountersAndDurations(t *testing.T) {
 		"# TYPE aisk_ping_cost_usd_total counter",
 		`aisk_ping_cost_usd_total{provider="counterprov",account="one"} 0.00012`,
 		`aisk_last_ping_duration_seconds{provider="counterprov",account="one"} 0.25`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestRenderAlertHealth(t *testing.T) {
+	t.Setenv("AISK_HOME", t.TempDir())
+	e := engine.New(engine.Options{})
+	rules := map[string]alert.Rule{
+		"fake:bad":  {},
+		"fake:good": {},
+	}
+	mon := alert.NewMonitor(alert.Options{
+		Rules:    rules,
+		Interval: time.Hour,
+		Reader:   live.NewReader(context.Background(), live.Options{Timeout: time.Second}),
+		Send:     func(context.Context, string) error { return nil },
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Account: func(id string) (*account.Account, error) {
+			if id == "fake:bad" {
+				return nil, errors.New("no such account")
+			}
+			return &account.Account{Provider: "fake", Name: "good"}, nil
+		},
+		Provider: func(string) (provider.Provider, error) { return &counterProv{}, nil },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mon.Run(ctx)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(mon.Health()) != 2 {
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("health=%v", mon.Health())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("monitor did not stop")
+	}
+	out := Render(e, mon, "v1.0.0")
+	for _, want := range []string{
+		"# TYPE aisk_alert_check_success gauge",
+		`aisk_alert_check_success{provider="fake",account="bad"} 0`,
+		`aisk_alert_check_success{provider="fake",account="good"} 1`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)

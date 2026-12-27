@@ -11,6 +11,8 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/nizarcan/aisk/internal/account"
+	"github.com/nizarcan/aisk/internal/alert"
 	"github.com/nizarcan/aisk/internal/paths"
 	"github.com/nizarcan/aisk/internal/window"
 )
@@ -48,6 +50,18 @@ type HTTP struct {
 	AuthTokenFile string `toml:"auth_token_file"`
 }
 
+// Alerts configures usage alerts. An account listed in Accounts is opted in;
+// without any, nothing is read or sent.
+type Alerts struct {
+	// WebhookURL is read from WebhookURLFile (0600 recommended).
+	WebhookURL     string `toml:"-"`
+	WebhookURLFile string `toml:"webhook_url_file"`
+	// Interval is how often each opted-in account's usage is read.
+	Interval Duration `toml:"interval"`
+	// Accounts is keyed by account ID ("claude:work").
+	Accounts map[string]alert.Rule `toml:"accounts"`
+}
+
 // Default HTTP settings.
 const (
 	DefaultHTTPHost = "127.0.0.1"
@@ -64,7 +78,8 @@ type Config struct {
 		// ActiveHours restricts when keepalive pings may fire (empty = always).
 		ActiveHours window.ActiveHours `toml:"active_hours"`
 	} `toml:"engine"`
-	HTTP    HTTP `toml:"http"`
+	HTTP    HTTP   `toml:"http"`
+	Alerts  Alerts `toml:"alerts"`
 	Metrics struct {
 		// Listen is deprecated: the old way to enable the HTTP server at an
 		// address. Use [http] or `aisk run --http`.
@@ -93,6 +108,7 @@ func Load(path string) (*Config, error) {
 	c.HTTP.Host, c.HTTP.Port = DefaultHTTPHost, DefaultHTTPPort
 	c.HTTP.MinInterval.Duration = 10 * time.Second
 	c.HTTP.ProbeTimeout.Duration = 10 * time.Second
+	c.Alerts.Interval.Duration = time.Minute
 
 	explicit := path != ""
 	if !explicit {
@@ -141,6 +157,9 @@ func Load(path string) (*Config, error) {
 	default:
 		return nil, fmt.Errorf("%s: log.level must be debug, info, warn, or error (got %q)", path, c.Log.Level)
 	}
+	if err := c.Alerts.load(); err != nil {
+		return nil, fmt.Errorf("%s: alerts.%w", path, err)
+	}
 	c.Metrics.Textfile = paths.Expand(c.Metrics.Textfile)
 	for k, v := range c.CLI {
 		c.CLI[k] = paths.Expand(v)
@@ -159,4 +178,38 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	return c, nil
+}
+
+// load validates the section, fills in defaults and reads the webhook URL.
+func (al *Alerts) load() error {
+	if al.Interval.Duration < 30*time.Second {
+		return errors.New("interval must be at least 30s")
+	}
+	if len(al.Accounts) == 0 {
+		return nil
+	}
+	for id, rule := range al.Accounts {
+		if _, _, err := account.ParseID(id); err != nil {
+			return fmt.Errorf("accounts: %w", err)
+		}
+		if rule.Thresholds == nil {
+			rule.Thresholds = alert.DefaultThresholds
+			al.Accounts[id] = rule
+		}
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("accounts.%q: %w", id, err)
+		}
+	}
+	if al.WebhookURLFile == "" {
+		return errors.New("webhook_url_file is required to alert on accounts")
+	}
+	raw, err := os.ReadFile(paths.Expand(al.WebhookURLFile))
+	if err != nil {
+		return fmt.Errorf("webhook_url_file: %w", err)
+	}
+	al.WebhookURL = strings.TrimSpace(string(raw))
+	if err := alert.ValidateWebhookURL(al.WebhookURL); err != nil {
+		return fmt.Errorf("webhook_url_file: %w", err)
+	}
+	return nil
 }
