@@ -27,7 +27,8 @@ const maxRetry = 10 * time.Minute
 type Options struct {
 	// Rules holds the opted-in accounts, keyed by account ID.
 	Rules map[string]Rules
-	// Interval is how often each of them is read.
+	// Interval is how often each of them is checked. Providers with a longer
+	// provider.ReadInterval are read only that often.
 	Interval time.Duration
 	Reader   *live.Reader
 	// Send delivers one message.
@@ -142,7 +143,7 @@ func (w *watcher) check(ctx context.Context) error {
 	if w.sent == nil {
 		w.sent = loadSent(a)
 	}
-	res, _, err := w.opts.Reader.Read(ctx, a, p, 0)
+	res, _, err := w.opts.Reader.Read(ctx, a, p, provider.ReadInterval(p))
 	if err != nil {
 		return err
 	}

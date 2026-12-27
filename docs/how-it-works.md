@@ -28,6 +28,7 @@ After a ping, `aisk` re-reads the usage endpoint (retrying briefly if the endpoi
 - **Limit awareness**: never pings while a provider reports the window limit as reached.
 - **Exponential backoff**: failing usage checks back off `2m -> 30m`; failing pings back off `5m -> 60m`.
 - **Boundary jitter**: adds `[0, engine.jitter)` (default `15s`) past window boundaries so aligned accounts do not fire simultaneously.
+- **Rate-limited checks**: when a usage check gets HTTP 429, `aisk` uses a reading made in the last 5 minutes by `/usage` or [alerts](alerts.md), if there is one, instead of failing.
 - **Expired access tokens**: treated as routine, not a failure. For Claude, `aisk` asks Claude Code to renew silently via `claude auth status --text` (no model call, no quota). Otherwise, `aisk` trusts the last known window until it ends and lets the next ping renew the token.
 - **Crash-safe state**: account metadata and state files are written via fsynced atomic renames; corrupt state files are backed up to `state.json.corrupt` instead of wedging the account.
 
@@ -50,7 +51,6 @@ Overnight ranges (such as `from = "22:00"`, `to = "06:00"`) are supported. Outsi
 - One goroutine per account, coordinated under a single daemon lock (`$STATE_DIR/daemon.lock`).
 - CLI commands (`login`, `remove`, `rename`, `pause`, `resume`, `ping`) wake a running daemon immediately over its Unix control socket (`$STATE_DIR/aisk.sock`, mode `0600`). `SIGHUP` also triggers a rescan, with periodic rescans as a fallback.
 - `AISK_HOME` overrides XDG directories to root config, data, and state under one path.
-- Usage alerts run separately from keepalive decisions (see [Alerts](alerts.md)).
 
 ```text
 ~/.config/aisk/config.toml                                    optional global config

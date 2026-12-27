@@ -65,6 +65,10 @@ func (*adapter) ConfirmAt(pingAt time.Time) time.Time {
 	return pingAt.Truncate(time.Hour).Add(65 * time.Minute)
 }
 
+// ReadInterval: read every minute, the usage endpoint answers more than half of
+// the reads with HTTP 429, including the keepalive's own.
+func (*adapter) ReadInterval() time.Duration { return 5 * time.Minute }
+
 func usageURL() string {
 	if u := os.Getenv("AISK_CLAUDE_USAGE_URL"); u != "" {
 		return u

@@ -27,6 +27,10 @@ const (
 	// postPingProbes is how often the usage endpoint is read after a ping
 	// before concluding that no window started.
 	postPingProbes = 4
+	// recentUsage is the oldest reading that may stand in for a rate-limited
+	// check. It must not exceed any provider's Params.Slack: an older projection
+	// would look like a running window.
+	recentUsage = 5 * time.Minute
 )
 
 // Options configure an Engine.
@@ -296,8 +300,9 @@ func (e *Engine) Record(a *account.Account, p provider.Provider, st *state.State
 	}
 }
 
-// ObserveUsage records a usage report read outside the engine (live HTTP
-// reads). It only updates what is displayed, never the keepalive decisions.
+// ObserveUsage records a usage report read outside the engine (live HTTP reads
+// and alerts). It updates what is displayed; the keepalive only falls back on it
+// when its own check is rate-limited.
 func (e *Engine) ObserveUsage(id string, u *window.Usage, at time.Time) {
 	cloned := u.Clone()
 	e.mu.Lock()
@@ -312,6 +317,22 @@ func (e *Engine) ObserveUsage(id string, u *window.Usage, at time.Time) {
 	if e.opts.OnUpdate != nil {
 		e.opts.OnUpdate()
 	}
+}
+
+// recent returns the newest usage report when it can stand in for a check now:
+// at most recentUsage old, read after the last ping, and once a pending ping is
+// due for confirmation, read after that time too.
+func (e *Engine) recent(id string, st *state.State, now time.Time) (*window.Usage, time.Time, bool) {
+	e.mu.Lock()
+	s := e.snaps[id]
+	e.mu.Unlock()
+	if s.Usage == nil || now.Sub(s.UsageAt) > recentUsage || !s.UsageAt.After(st.LastPing) {
+		return nil, time.Time{}, false
+	}
+	if p := st.Pending; p != nil && !now.Before(p.CheckAt) && s.UsageAt.Before(p.CheckAt) {
+		return nil, time.Time{}, false
+	}
+	return s.Usage.Clone(), s.UsageAt, true
 }
 
 func (e *Engine) setBusy(id string, on bool) {
@@ -539,6 +560,14 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 		return stepOutcome{canceled: true}
 	}
 	now = e.now()
+	readAt := now
+	if provider.RateLimited(perr) {
+		if recent, at, ok := e.recent(a.ID(), st, now); ok {
+			log.Info("usage check rate-limited; using a recent reading", "read_at", at)
+			e.addStats(a.ID(), func(s *Stats) { s.ProbesError++ })
+			u, readAt, perr = recent, at, nil
+		}
+	}
 	var dec window.Decision
 	if refreshed {
 		log.Info("access token was expired; renewed it")
@@ -547,7 +576,9 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 	switch {
 	case perr == nil:
 		e.addStats(a.ID(), func(s *Stats) {
-			s.ProbesOK++
+			if readAt.Equal(now) {
+				s.ProbesOK++
+			}
 			s.LastProbeDuration = probeDur
 			if refreshed {
 				s.RefreshesOK++
@@ -557,8 +588,8 @@ func (e *Engine) step(ctx context.Context, a *account.Account, p provider.Provid
 			log.Info("usage check recovered")
 		}
 		st.ProbeKnown, st.ProbeOK, st.ProbeError = true, true, ""
-		st.LastProbeOK, st.ProbeFailures, st.AuthNeedRefresh = now, 0, false
-		keepUsage(st, u, now)
+		st.LastProbeOK, st.ProbeFailures, st.AuthNeedRefresh = readAt, 0, false
+		keepUsage(st, u, readAt)
 		dec = e.judge(st, u.Session, now, params, log)
 
 	case errors.Is(perr, provider.ErrAuthExpired):
@@ -793,6 +824,9 @@ func (e *Engine) ping(ctx context.Context, a *account.Account, p provider.Provid
 	if perr != nil {
 		st.ProbeKnown, st.ProbeOK, st.ProbeError = true, false, "after ping: "+perr.Error()
 		st.ProbeFailures++
+		// Remember the ping, so the next reading confirms its window instead of
+		// taking it for a projection and pinging again.
+		st.Pending = &state.Pending{PingAt: pingAt, CheckAt: p.ConfirmAt(pingAt)}
 		log.Warn("usage check after ping failed", "err", perr)
 		return stepOutcome{wait: backoff(2*time.Minute, 30*time.Minute, st.ProbeFailures), pinged: true}
 	}

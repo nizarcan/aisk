@@ -56,7 +56,7 @@ type Alerts struct {
 	// WebhookURL is read from WebhookURLFile (0600 recommended).
 	WebhookURL     string `toml:"-"`
 	WebhookURLFile string `toml:"webhook_url_file"`
-	// Interval is how often each opted-in account's usage is read.
+	// Interval is how often each opted-in account's usage is checked.
 	Interval Duration `toml:"interval"`
 	// Accounts is keyed by account ID ("claude:work").
 	Accounts map[string]alert.Rules `toml:"accounts"`

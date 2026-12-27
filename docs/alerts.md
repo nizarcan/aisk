@@ -41,7 +41,7 @@ Alerts run in `aisk run` whether or not HTTP is enabled. Restart the daemon afte
 | Option | Default | Meaning | Limits |
 |---|---|---|---|
 | `webhook_url_file` | none | File holding the webhook URL | Required when any account is listed; `http(s)` URL; `~` expanded |
-| `interval` | `1m` | How often each opted-in account is read | At least `30s` |
+| `interval` | `1m` | How often each opted-in account is checked | At least `30s`; Claude is read at most every 5 minutes because its endpoint rate-limits |
 | `accounts.<id>[].windows` | none | Provider window names to alert on | At least one; a missing window fails the check |
 | `accounts.<id>[].thresholds` | `[80, 95]` | Used percentages that trigger alerts | Integers `1`-`99`; reaching the limit always alerts |
 | `accounts.<id>[].mention` | none | Mattermost usernames tagged in the message | Lowercase `[a-z0-9._-]+`, no `@` |

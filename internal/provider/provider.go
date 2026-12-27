@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,6 +115,21 @@ type LoginMover interface {
 	CopyLogin(from, to *account.Account) (copied bool, err error)
 	// DropLogin deletes it (after a rename, or a purge).
 	DropLogin(a *account.Account) error
+}
+
+// ReadLimiter is implemented by providers whose usage endpoint refuses frequent
+// reads.
+type ReadLimiter interface {
+	// ReadInterval is the shortest sustainable time between periodic reads.
+	ReadInterval() time.Duration
+}
+
+// ReadInterval is p's ReadLimiter interval, or 0 when it has none.
+func ReadInterval(p Provider) time.Duration {
+	if l, ok := p.(ReadLimiter); ok {
+		return l.ReadInterval()
+	}
+	return 0
 }
 
 // Registry holds provider adapters keyed by provider ID and is safe for
@@ -502,4 +518,11 @@ func (e *HTTPError) Error() string {
 		return fmt.Sprintf("usage endpoint HTTP %d: %s", e.Status, Tail(e.Body, 200))
 	}
 	return fmt.Sprintf("usage endpoint HTTP %d", e.Status)
+}
+
+// RateLimited reports whether err is a usage endpoint refusing a read because
+// of too many recent ones.
+func RateLimited(err error) bool {
+	var he *HTTPError
+	return errors.As(err, &he) && he.Status == http.StatusTooManyRequests
 }

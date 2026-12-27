@@ -443,3 +443,34 @@ func TestRunBackoff(t *testing.T) {
 		})
 	}
 }
+
+type limitedProv struct{ *fakeProv }
+
+func (limitedProv) ReadInterval() time.Duration { return 5 * time.Minute }
+
+func TestReadIntervalSpacesReads(t *testing.T) {
+	t.Setenv("AISK_HOME", t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		prov := &fakeProv{usage: testUsage(testWindow("weekly", 10, time.Now().Add(24*time.Hour)))}
+		m := NewMonitor(Options{
+			Rules:    map[string]Rules{"fake:a": {{Windows: []string{"weekly"}, Thresholds: []int{80}}}},
+			Interval: time.Minute,
+			Reader:   live.NewReader(context.Background(), live.Options{}),
+			Send:     func(context.Context, string) error { return nil },
+			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Account: func(string) (*account.Account, error) {
+				return &account.Account{Provider: "fake", Name: "a"}, nil
+			},
+			Provider: func(string) (provider.Provider, error) { return limitedProv{prov}, nil },
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 59*time.Minute+30*time.Second)
+		defer cancel()
+		m.Run(ctx)
+		if got := prov.probeCount(); got != 12 {
+			t.Fatalf("read %d times in an hour, want 12", got)
+		}
+		if !m.Health()["fake:a"] {
+			t.Fatal("a reused reading must count as healthy")
+		}
+	})
+}

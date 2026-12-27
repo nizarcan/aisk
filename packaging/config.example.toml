@@ -43,7 +43,8 @@ probe_timeout = "10s"
 # [alerts]
 # # File holding the webhook URL (0600 recommended).
 # webhook_url_file = "~/.config/aisk/alerts.webhook"
-# # How often each opted-in account is read (minimum "30s").
+# # How often each opted-in account is checked (minimum "30s"; Claude is read
+# # at most every 5 minutes because its endpoint rate-limits).
 # interval = "1m"
 #
 # # Repeat this block for further rules, e.g. to tag others at other thresholds.
